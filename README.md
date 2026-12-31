@@ -152,3 +152,22 @@ git push origin main --follow-tags   # 推送 main 和标签，自动触发 CI �
 ```
 
 推送 SemVer 标签后，GitHub 仓库的 Releases 页面会自动出现该版本及编译好的 `dist` 发布包。
+
+## 生成配套请求头（`buildHeaders`）
+
+`dist/headers.js`（也已通过 `core` 重新导出）提供纯函数 `buildHeaders`，按官方桌面抓包的内部关联规则生成完整请求头：
+
+- `kind: 'rest'`（默认非对话业务接口）：生成 11 个通用头（含 `x-device-token`、`x-user-id`、`x-domain`、`x-request-id`、`user-agent` 等）。
+- `kind: 'chat'`（默认）：生成完整 **44 个**官方对话请求头（含会话 ID 五件套、`x-agent-*`、`x-stainless-*`、`x-userinfo`、trace/b3 与 `baggage`）。
+  - 传入同一个 `conversationId` 可以串联多轮对话（每轮会自动生成新的 `conversationRequestId` 和 `messageId`）。
+  - `gzip: true`（默认）会加 `content-encoding: gzip`，发送时请把请求体用 gzip 压缩后再传；不需要压缩可传 `gzip: false`。
+  - 企业账号可传 `enterpriseId` 自动加 `x-enterprise-id` / `x-tenant-id`。
+
+示例：
+
+```js
+const { buildHeaders, getToken } = require('D:/WorkBuddy/wb-signer');
+// 需自行提供登录态里的 accessToken 和 uid（仅本机使用，勿外泄）
+const deviceToken = (await getToken()).signature;
+const h = buildHeaders({ kind: 'chat', accessToken, userId: uid, deviceToken, gzip: true });
+```

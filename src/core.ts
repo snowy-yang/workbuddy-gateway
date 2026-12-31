@@ -369,3 +369,6 @@ export async function status(): Promise<void> {
     console.log(`导出服务: 运行中 PID=${info.pid} 地址=http://127.0.0.1:${info.port} 缓存票年龄=${h.cacheAgeMs}ms`);
   }
 }
+
+export { buildHeaders, uuidV7Hex } from './headers';
+export type { HeaderOptions } from './headers';
