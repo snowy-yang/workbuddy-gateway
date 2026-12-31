@@ -5,7 +5,6 @@ import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { path7za } from '7zip-bin';
 
 export interface RuntimeInfo {
   version: string;
@@ -100,7 +99,7 @@ export function isFullExtract(): boolean {
 }
 
 function listZipMembers(zipPath: string): string[] {
-  const out = execFileSync(path7za, ['l', zipPath, '-slt'], {
+  const out = execFileSync(get7zaPath(), ['l', zipPath, '-slt'], {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
     windowsHide: true,
@@ -111,6 +110,11 @@ function listZipMembers(zipPath: string): string[] {
     .split(/\r?\n/)
     .filter((line) => line.startsWith('Path = '))
     .map((line) => line.slice('Path = '.length).trim());
+}
+
+function get7zaPath(): string {
+  const { path7za } = require('7zip-bin') as { path7za: string };
+  return path7za;
 }
 
 export async function extractZipWith7z(zipPath: string, destDir: string, full = false): Promise<string> {
@@ -150,7 +154,7 @@ export async function extractZipWith7z(zipPath: string, destDir: string, full = 
     args.push(...selected);
   }
 
-  execFileSync(path7za, args, {
+  execFileSync(get7zaPath(), args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15 * 60 * 1000,
     windowsHide: true,

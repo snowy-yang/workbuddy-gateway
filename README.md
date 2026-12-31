@@ -17,12 +17,10 @@
 
 ```bash
 npm ci
-# prepare 脚本会在 npm ci 时自动执行 npm run build 生成 dist/
-# 修改 src/ 后可随时手动重新编译：
-npm run build
+npm run build   # 编译 src/ 到 dist/（修改源码后重新执行即可）
 ```
 
-> 如果想直接使用预编译好的 `dist/`，可到 Codeberg 仓库的 Releases 页面下载 CI 自动发布的 `wb-signer-<版本>.tgz` 附件（内含 `dist/`、`package.json`、`README.md` 与 `LICENSE`），解压后在包目录运行 `npm ci --omit=dev` 即可。
+> 如果想直接使用预编译好的 `dist/`，可到 Codeberg 仓库的 Releases 页面下载 CI 自动发布的 `wb-signer-<版本>.tgz` 附件（内含 `dist/`、`package.json`、`README.md` 与 `LICENSE`），解压后在包目录运行 `npm install --omit=dev` 即可。
 
 ## 如何运行（命令行）
 

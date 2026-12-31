@@ -14,8 +14,7 @@
     "status": "node dist/cli.js status",
     "stop": "node dist/cli.js stop",
     "setup": "node dist/cli.js setup",
-    "prepack": "npm run build",
-    "prepare": "npm run build"
+    "prepack": "npm run build"
   },
   "dependencies": {
     "7zip-bin": "^5.2.0"

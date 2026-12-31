@@ -61,7 +61,7 @@ if (releaseRes.status === 200) {
   releaseRes = await api(`${apiBase}/repos/${repo}/releases`, 'POST', JSON.stringify({
     tag_name: tag,
     name: `wb-signer ${tag}`,
-    body: `由 GitHub Actions 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README。解压后在包目录执行 \`npm ci --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
+    body: `由 GitHub Actions 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README。解压后在包目录执行 \`npm install --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
     draft: false,
     prerelease: tag.includes('-'),
   }), { 'Content-Type': 'application/json' });
