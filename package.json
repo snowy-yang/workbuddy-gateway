@@ -27,5 +27,13 @@
   "license": "AGPL-3.0-only",
   "files": [
     "dist"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snowy-yang/WorkBuddySigner.git"
+  },
+  "homepage": "https://github.com/snowy-yang/WorkBuddySigner#readme",
+  "bugs": {
+    "url": "https://github.com/snowy-yang/WorkBuddySigner/issues"
+  }
 }

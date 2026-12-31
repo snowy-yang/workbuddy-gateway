@@ -1,13 +1,12 @@
-// Codeberg Woodpecker 发版脚本（仅使用 Node 内置能力与 npm pack，无额外依赖）。
-// 流程：校验 SemVer 标签 -> 校验与 package.json version 一致 -> npm pack 打包 dist -> 创建 Release 并上传资产。
+// GitHub Actions 发版脚本（仅使用 Node 内置能力与 npm pack，无额外依赖）。
+// 流程：校验 SemVer 标签 -> 校验与 package.json version 一致 -> npm pack 打包 dist -> 创建 GitHub Release 并上传资产。
 
 import fs from 'node:fs';
-import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const SEMVER_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
-const tag = process.env.CI_COMMIT_TAG || '';
+const tag = process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG || '';
 if (!SEMVER_TAG_RE.test(tag)) {
   console.log(`非语义化版本标签 (${tag || '<empty>'})，跳过发版。SemVer 格式示例: v1.0.0, v1.2.3-beta.1`);
   process.exit(0);
@@ -20,45 +19,49 @@ if (tag !== expectedTag) {
   process.exit(1);
 }
 
-const token = process.env.CODEBERG_TOKEN;
+const token = process.env.GITHUB_TOKEN;
 if (!token) {
-  console.error('缺少 CODEBERG_TOKEN secret（请在 Woodpecker 仓库 Secrets 中配置 codeberg_token）');
+  console.error('缺少 GITHUB_TOKEN（请在 release workflow 中注入 secrets.GITHUB_TOKEN）');
   process.exit(1);
 }
 
-// 仓库名从 Woodpecker 环境变量读取（fallback 当前仓库）
-const repoFullName = process.env.CI_REPO || process.env.DRONE_REPO || 'hhhge/WorkBuddySinger';
-const apiBase = 'https://codeberg.org/api/v1';
-const headers = { Authorization: `token ${token}` };
+const repo = process.env.GITHUB_REPOSITORY || 'snowy-yang/WorkBuddySigner';
+const apiBase = 'https://api.github.com';
+const authHeaders = {
+  Authorization: `Bearer ${token}`,
+  Accept: 'application/vnd.github+json',
+  'X-GitHub-Api-Version': '2022-11-28',
+  'User-Agent': 'wb-signer-release-script',
+};
 
+const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 console.log('执行 npm pack 构建并打包 dist ...');
-execFileSync('npm', ['pack'], { stdio: 'inherit' });
-const tarball = `wb-signer-${pkg.version}.tgz`;
+execFileSync(npmCmd, ['pack'], { stdio: 'inherit' });
+const tarball = `${pkg.name}-${pkg.version}.tgz`;
 if (!fs.existsSync(tarball)) {
   console.error(`npm pack 未生成预期文件: ${tarball}`);
   process.exit(1);
 }
 
-async function api(method, apiPath, body, extraHeaders = {}) {
-  const res = await fetch(`${apiBase}${apiPath}`, { method, headers: { ...headers, ...extraHeaders }, body });
+async function api(url, method, body, extraHeaders = {}) {
+  const res = await fetch(url, { method, headers: { ...authHeaders, ...extraHeaders }, body });
   const text = await res.text();
   let json;
   try { json = JSON.parse(text); } catch { json = text; }
   return { status: res.status, ok: res.ok, body: json };
 }
 
-let releaseRes = await api('GET', `/repos/${repoFullName}/releases/tags/${encodeURIComponent(tag)}`);
+let releaseRes = await api(`${apiBase}/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, 'GET');
 let release;
 if (releaseRes.status === 200) {
   release = releaseRes.body;
   console.log(`复用已存在的 Release #${release.id}`);
 } else {
-  console.log(`创建 Release ${tag} ...`);
-  releaseRes = await api('POST', `/repos/${repoFullName}/releases`, JSON.stringify({
+  console.log(`创建 GitHub Release ${tag} ...`);
+  releaseRes = await api(`${apiBase}/repos/${repo}/releases`, 'POST', JSON.stringify({
     tag_name: tag,
-    target: 'main',
     name: `wb-signer ${tag}`,
-    body: `由 Codeberg CI 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README，解压后执行 \`npm ci --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
+    body: `由 GitHub Actions 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README。解压后在包目录执行 \`npm ci --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
     draft: false,
     prerelease: tag.includes('-'),
   }), { 'Content-Type': 'application/json' });
@@ -69,24 +72,27 @@ if (releaseRes.status === 200) {
   release = releaseRes.body;
 }
 
-// 若同名资产已存在则先删除，保证幂等
-const assets = release.assets || [];
-const existing = assets.find((a) => a.name === tarball);
-if (existing) {
-  await api('DELETE', `/repos/${repoFullName}/releases/${release.id}/assets/${existing.id}`);
+const assetsList = await api(`${apiBase}/repos/${repo}/releases/${release.id}/assets`, 'GET');
+if (Array.isArray(assetsList.body)) {
+  for (const a of assetsList.body) {
+    if (a.name === tarball) {
+      await api(`${apiBase}/repos/${repo}/releases/assets/${a.id}`, 'DELETE');
+    }
+  }
 }
 
 const fileBytes = fs.readFileSync(tarball);
-const form = new FormData();
-form.append('attachment', new Blob([fileBytes], { type: 'application/octet-stream' }), tarball);
-
 console.log(`上传 Release 资产: ${tarball} (${fileBytes.length} bytes) ...`);
-const up = await api('POST', `/repos/${repoFullName}/releases/${release.id}/assets?name=${encodeURIComponent(tarball)}`, form);
+const up = await api(
+  `https://uploads.github.com/repos/${repo}/releases/${release.id}/assets?name=${encodeURIComponent(tarball)}`,
+  'POST',
+  fileBytes,
+  { 'Content-Type': 'application/octet-stream' },
+);
 if (!up.ok) {
   console.error('上传资产失败:', up.status, JSON.stringify(up.body));
   process.exit(1);
 }
 
-// 清理工作目录生成的 tgz
 fs.rmSync(tarball, { force: true });
-console.log(`发版成功: https://codeberg.org/${repoFullName}/releases/tag/${tag}`);
+console.log(`发版成功: ${up.body.html_url || release.html_url}`);

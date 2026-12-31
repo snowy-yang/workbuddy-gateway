@@ -129,21 +129,18 @@ curl -H "Authorization: Bearer $(node -e "console.log(require('./state/endpoint.
 - 导出的签名只包含本机设备画像，**不包含你的 WorkBuddy 账号 token**。
 - 将签名用于请求 `workbuddy.cn` 时，请匹配 `109144` 对应的 Windows 桌面身份头（含 `content-encoding: gzip`），与供票进程保持**同一公网出口 IP**，并避免同一设备画像给多个账号并发共用。
 
-## 语义化版本发版与 Codeberg CI
+## 语义化版本发版与 GitHub Actions
 
-仓库使用 Codeberg 官方 CI（Woodpecker，工作流位于 `.woodpecker/`）和严格的语义化版本控制（SemVer `vMAJOR.MINOR.PATCH`）：
+仓库使用 **GitHub Actions**（工作流位于 `.github/workflows/`）和语义化版本控制（SemVer `vMAJOR.MINOR.PATCH`）：
 
-- `.woodpecker/ci.yaml`：每次 push 或 Pull Request 触发，只做 `npm ci` 与编译检查，**不接触发版密钥**。
-- `.woodpecker/release.yaml`：仅打标签（tag）推送时触发，执行 `scripts/release.mjs`：
+- `ci.yml`：每次 push 到 `main` 或 Pull Request 触发，只做 `npm ci`、TypeScript 编译、CLI 冒烟检查和 `npm pack` 检查。
+- `release.yml`：仅推送 `v*.*.*` 标签时触发，执行 `scripts/release.mjs`：
   1. 校验标签是否为合法 SemVer（非 SemVer 标签自动跳过）；
   2. 强制校验标签与 `package.json` 的 `version` 完全一致（不一致则报错拒绝发版）；
   3. `npm pack`（自动 `prepack` 编译最新 `dist`）打出发布包；
-  4. 在 Codeberg 创建对应 Release 并上传 `wb-signer-<版本>.tgz` 资产。
+  4. 在 GitHub 创建对应 Release 并上传 `wb-signer-<版本>.tgz` 资产。
 
-### 首次启用 CI（维护者一次性配置）
-
-1. 登录 Codeberg 的 Woodpecker 服务 https://ci.codeberg.org ，在仓库列表中为 `hhhge/WorkBuddySinger` 打开激活开关（会自动挂好 Codeberg webhook）。
-2. 在 Woodpecker 中进入该仓库的 **Settings → Secrets**，添加名为 **`codeberg_token`** 的 Secret，值为一个 Codeberg Personal Access Token（只需勾选 `write:repository` 权限）。Woodpecker 建议同时限制该 secret 仅在 tag/受信事件可用（本工作流只在 `event: tag` 中引用它）。
+发版使用 GitHub Actions 内置的 `secrets.GITHUB_TOKEN`（工作流已声明 `permissions: contents: write`），**无需手动配置额外 token**。
 
 ### 日常发版步骤
 
@@ -151,9 +148,9 @@ curl -H "Authorization: Bearer $(node -e "console.log(require('./state/endpoint.
 
 ```bash
 # 修复 bug：1.0.0 -> 1.0.1；新功能向后兼容：1.0.0 -> 1.1.0；不兼容变更：1.0.0 -> 2.0.0
-npm version patch        # 或 minor / major（会自动更新 package.json、提交 commit 并打 vX.Y.Z 注解标签）
+npm version patch        # 或 minor / major（自动更新 package.json、提交 commit 并打 vX.Y.Z 注解标签）
 
-git push origin main --follow-tags   # 推送 main 和 SemVer 标签，自动触发发版工作流
+git push origin main --follow-tags   # 推送 main 和标签，自动触发 CI 发版
 ```
 
-推送 SemVer 标签后，Codeberg 的 Releases 页面会自动出现该版本及编译好的 `dist` 发布包。
+推送 SemVer 标签后，GitHub 仓库的 Releases 页面会自动出现该版本及编译好的 `dist` 发布包。
