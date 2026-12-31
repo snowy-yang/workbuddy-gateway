@@ -12,7 +12,10 @@
     "start": "node dist/cli.js start",
     "token": "node dist/cli.js token",
     "status": "node dist/cli.js status",
-    "stop": "node dist/cli.js stop"
+    "stop": "node dist/cli.js stop",
+    "setup": "node dist/cli.js setup",
+    "prepack": "npm run build",
+    "prepare": "npm run build"
   },
   "dependencies": {
     "7zip-bin": "^5.2.0"
@@ -21,5 +24,8 @@
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2"
   },
-  "license": "AGPL-3.0-only"
+  "license": "AGPL-3.0-only",
+  "files": [
+    "dist"
+  ]
 }

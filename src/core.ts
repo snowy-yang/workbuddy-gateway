@@ -15,6 +15,7 @@ export interface RuntimeInfo {
   turingModule: string;
   zipUrl: string;
   setupAt: number;
+  extractMode?: 'selective' | 'full';
 }
 
 export interface EndpointInfo {
@@ -93,16 +94,67 @@ function findFileUpwardsLimited(root: string, fileName: string): string | null {
   return null;
 }
 
-export async function extractZipWith7z(zipPath: string, destDir: string): Promise<string> {
+export function isFullExtract(): boolean {
+  const v = String(process.env.WB_SIGNER_FULL_EXTRACT || '').trim().toLowerCase();
+  return v === '1' || v === 'true';
+}
+
+function listZipMembers(zipPath: string): string[] {
+  const out = execFileSync(path7za, ['l', zipPath, '-slt'], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  });
+  const sepIdx = out.indexOf('----------');
+  const body = sepIdx >= 0 ? out.slice(sepIdx) : out;
+  return body
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('Path = '))
+    .map((line) => line.slice('Path = '.length).trim());
+}
+
+export async function extractZipWith7z(zipPath: string, destDir: string, full = false): Promise<string> {
   const tmpDir = path.join(path.dirname(destDir), '.tmp-' + path.basename(destDir));
   fs.rmSync(tmpDir, { recursive: true, force: true });
   fs.mkdirSync(tmpDir, { recursive: true });
 
-  console.error('[setup] 使用 7z 完整解压 zip ...');
-  execFileSync(path7za, ['x', zipPath, `-o${tmpDir}`, '-y'], {
+  const args = ['x', zipPath, `-o${tmpDir}`, '-y'];
+  if (full) {
+    console.error('[setup] 使用 7z 全量解压 zip ...');
+  } else {
+    const members = listZipMembers(zipPath);
+    const exeMembers = members.filter((n) => {
+      const norm = n.replace(/\\/g, '/');
+      return norm === 'WorkBuddy-app.exe' || norm.endsWith('/WorkBuddy-app.exe');
+    });
+    if (exeMembers.length === 0) throw new Error('zip 列表中找不到 WorkBuddy-app.exe');
+    const exeMember = exeMembers.sort((a, b) => a.length - b.length)[0];
+    const normExe = exeMember.replace(/\\/g, '/');
+    const prefix = normExe.slice(0, normExe.length - 'WorkBuddy-app.exe'.length);
+    const exactRoot = new Set([
+      'WorkBuddy-app.exe', 'icudtl.dat', 'snapshot_blob.bin', 'v8_context_snapshot.bin',
+      'resources.pak', 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'version',
+    ]);
+    const selected = members.filter((n) => {
+      const norm = n.replace(/\\/g, '/');
+      if (!norm.startsWith(prefix) || norm.endsWith('/')) return false;
+      const rel = norm.slice(prefix.length);
+      return (
+        exactRoot.has(rel)
+        || (!rel.includes('/') && rel.endsWith('.dll'))
+        || rel.startsWith('resources/app.asar.unpacked/native/turing-sdk/')
+        || rel === 'resources/app.asar.unpacked/cli/product.json'
+      );
+    });
+    console.error(`[setup] 使用 7z 选择性解压 ${selected.length} 个必需文件 ...`);
+    args.push(...selected);
+  }
+
+  execFileSync(path7za, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15 * 60 * 1000,
     windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
   });
 
   const exeInTmp = findFileUpwardsLimited(tmpDir, 'WorkBuddy-app.exe');
@@ -127,19 +179,24 @@ export async function setupRuntime(force = false): Promise<RuntimeInfo> {
   const productVersion = meta.version.split('.').slice(0, 3).join('.');
   const zipUrl = meta.url.endsWith('.exe') ? meta.url.slice(0, -4) + '.zip' : meta.url;
   if (!zipUrl.endsWith('.zip')) throw new Error(`官方接口未提供 zip 归档: ${meta.url}`);
+  const mode: 'selective' | 'full' = isFullExtract() ? 'full' : 'selective';
 
   if (!force && fs.existsSync(CURRENT_FILE)) {
     const cur: RuntimeInfo = JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8'));
-    if (cur.version === meta.version && fs.existsSync(cur.exe) && fs.existsSync(cur.turingModule)) {
-      console.error(`[setup] 已是最新版本 ${cur.version}，无需重新下载。`);
+    const curMode = cur.extractMode || 'selective';
+    if (cur.version === meta.version && curMode === mode && fs.existsSync(cur.exe) && fs.existsSync(cur.turingModule)) {
+      console.error(`[setup] 已是最新版本 ${cur.version}（${mode} 模式），无需重新下载。`);
       return cur;
     }
   }
 
+  const wasRunning = Boolean(await getRunningInfo());
+  if (wasRunning) await stopService();
+
   fs.mkdirSync(RUNTIME_ROOT, { recursive: true });
   const zipPath = await downloadZip(zipUrl, path.join(DOWNLOAD_DIR, `WorkBuddy-${meta.version}.zip`));
   const destDir = path.join(RUNTIME_ROOT, meta.version);
-  const exe = await extractZipWith7z(zipPath, destDir);
+  const exe = await extractZipWith7z(zipPath, destDir, mode === 'full');
   const runtimeDir = path.dirname(exe);
 
   const cur: RuntimeInfo = {
@@ -150,9 +207,13 @@ export async function setupRuntime(force = false): Promise<RuntimeInfo> {
     turingModule: path.join(runtimeDir, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk', 'build', 'Release', 'turing_sdk.node'),
     zipUrl,
     setupAt: Math.floor(Date.now() / 1000),
+    extractMode: mode,
   };
   fs.writeFileSync(CURRENT_FILE, JSON.stringify(cur, null, 2), 'utf8');
-  console.error(`[setup] 就绪: 版本 ${meta.version} -> ${runtimeDir}`);
+
+  // 解包成功后删除已下载的 zip，释放磁盘空间
+  fs.rmSync(zipPath, { force: true });
+  console.error(`[setup] 就绪（${mode} 模式）: 版本 ${meta.version} -> ${runtimeDir}，已删除 zip 压缩包`);
 
   for (const entry of fs.readdirSync(RUNTIME_ROOT, { withFileTypes: true })) {
     if (entry.isDirectory() && path.join(RUNTIME_ROOT, entry.name) !== destDir) {
@@ -163,6 +224,8 @@ export async function setupRuntime(force = false): Promise<RuntimeInfo> {
       }
     }
   }
+
+  if (wasRunning) await startService(true);
   return cur;
 }
 

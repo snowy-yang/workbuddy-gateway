@@ -1,0 +1,13 @@
+# 普通提交 / PR 只做安装与编译检查，不接触发版密钥。
+when:
+  - event: push
+  - event: pull_request
+
+steps:
+  - name: build-check
+    image: node:20-bookworm
+    commands:
+      - npm ci
+      - npm run build
+      - node dist/cli.js --help > /dev/null
+      - npm pack --dry-run
