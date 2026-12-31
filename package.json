@@ -1,6 +1,6 @@
 {
   "name": "wb-signer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Standalone WorkBuddy x-device-token exporter using official SDK (TypeScript source + compiled JS)",
   "type": "commonjs",
   "main": "dist/core.js",
