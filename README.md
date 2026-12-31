@@ -1,173 +1,161 @@
-# WorkBuddySinger
+# workbuddy-gateway
 
-基于 WorkBuddy 官方签名模块（`turing_sdk.node`）的独立签名（`x-device-token`）导出器。
+基于 WorkBuddy 官方签名模块（`turing_sdk.node`）与官方协议实现的本地网关，提供：
 
-- 用官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`）独立拉起签名服务，**不弹桌面窗口、不打开虚拟机、不注入第三方模块、不改系统安装目录**。
-- 自动查询官方最新版 → 下载官方 `.zip` 归档 → 用 7z 解压（支持选择性/全量）→ **解包完成后自动删除 zip**。
-- 本地缓存 4.5 分钟 + 并发单飞去重；服务只监听 `127.0.0.1` 随机端口，带随机口令鉴权并拒绝网页跨站请求。
+- **真实签名导出（`x-device-token`）**：独立进程加载官方 SDK 出票，不弹桌面窗口、不跑虚拟机、零注入。
+- **登录态管理**：浏览器 SSO 独立登录、桌面登录态安全导入、AES-256-GCM 本地加密落盘、单飞 + 冷却刷新 token。
+- **签到与保活**：每日签到查询/领取（兼容 HTTP 400 业务拒绝码）、在线会话心跳（按服务端 `next_heartbeat_seconds` 自适应间隔）、定时自动签到（账号错峰分钟）。
+- **OpenAI 兼容接口**：`/v1/chat/completions`（SSE 流式透传 + 非流式聚合，支持 tools）、`/v1/models`，内部自动补齐全套官方请求头与真实设备签名。
+- **完整请求头生成器**：`buildHeaders` 生成与官方抓包一致的 44 个对话头或 11 个通用 REST 头。
 
 ## 环境要求
 
 - Windows x64
-- Node.js ≥ 20（以及 npm）
+- Node.js ≥ 20（及 npm）
 
-## 安装与编译
+## 安装与构建
 
-仓库**不提交 `dist/`**，通过编译或 CI 发版生成 `dist/`。克隆仓库后执行：
+从源码构建（`dist/` 不提交进 git）：
 
 ```bash
+git clone https://github.com/snowy-yang/workbuddy-gateway.git
+cd workbuddy-gateway
 npm ci
-npm run build   # 编译 src/ 到 dist/（修改源码后重新执行即可）
+npm run build
 ```
 
-> 如果想直接使用预编译好的 `dist/`，可到 Codeberg 仓库的 Releases 页面下载 CI 自动发布的 `wb-signer-<版本>.tgz` 附件（内含 `dist/`、`package.json`、`README.md` 与 `LICENSE`），解压后在包目录运行 `npm install --omit=dev` 即可。
-
-## 如何运行（命令行）
-
-所有命令都不需要 ts-node，直接用 Node 跑编译后的 JS：
+或者直接安装 GitHub Releases 的预编译包（包含编译好的 `dist/`，**无需安装 TypeScript**）：
 
 ```bash
-# 1. 下载并解包最新版运行组件（默认选择性解包，自动删除 zip）
-node dist/cli.js setup
-
-# 2. 启动常驻导出服务（未 setup 会自动先 setup）
-node dist/cli.js start
-
-# 3. 输出一个签名（stdout 为纯签名串，进度日志在 stderr）
-node dist/cli.js token
-
-# 其他子命令
-node dist/cli.js token --fresh    # 强制向官方 SDK 要一张新票（默认走缓存）
-node dist/cli.js token --json     # 以 JSON 输出签名和缓存元信息
-node dist/cli.js status           # 查看运行版本、PID、端口和缓存状态
-node dist/cli.js stop             # 停止导出服务
+npm install -g workbuddy-gateway-2.0.0.tgz
+# 全局可用 workbuddy-gateway 命令（或 wb-signer 别名）
+workbuddy-gateway --help
 ```
 
-也可以使用 npm 快捷脚本：
+解压预编译包本地使用也可以：解压后执行 `npm install --omit=dev`，然后 `node dist/cli.js <命令>`。
+
+## 快速开始
+
+### 1. 准备账号登录态（二选一）
 
 ```bash
-npm run setup
-npm start
-npm run token
-npm run status
-npm run stop
+# 方式 A：网关独立浏览器登录（推荐长期使用：独立会话，网关自己刷新 token，不与桌面互相影响）
+node dist/cli.js login
+# 自动打开浏览器授权链接；如无浏览器环境用 node dist/cli.js login --no-open 手动复制链接
+
+# 方式 B：导入当前官方桌面 WorkBuddy 已登录的会话（免扫码立即可用）
+node dist/cli.js import
+# 安全保护：import 的会话默认 autoRefresh=false（防止和桌面端同时刷同一个 refreshToken 导致互踩吊销）。
+# 它只适合直接用当前 accessToken 调用；accessToken 有效期约 28 天。
 ```
 
-## 选择全量解包还是选择性解包（环境变量）
+### 2. 签到、积分与保活
 
-通过环境变量 **`WB_SIGNER_FULL_EXTRACT`** 控制解包方式：
-
-- **默认（不设或为 `0`/`false`）**：**选择性解包**，只从 zip 中解出运行签名必需的组件（约 260MB）；
-- **`1` 或 `true`**：**全量解包**整个 zip（约 1.4GB，包含完整 `app.asar` 等全部资源）。
-
-在 `setup` 时生效（切换模式会自动重新下载/解包；重解压前会自动停止旧服务、完成后自动重启）：
-
-PowerShell：
-```powershell
-# 选择性（默认）
-node dist/cli.js setup --force
-
-# 全量
-$env:WB_SIGNER_FULL_EXTRACT="1"
-node dist/cli.js setup --force
-Remove-Item Env:WB_SIGNER_FULL_EXTRACT
-```
-
-Bash / Git Bash：
 ```bash
-# 选择性（默认）
-node dist/cli.js setup --force
+node dist/cli.js accounts                  # 查看已保存账号（不输出任何明文 token）
+node dist/cli.js checkin --status-only     # 查询今天是否已签到（对齐官方 today_checked_in）
+node dist/cli.js checkin                   # 执行每日签到领取积分（已签到自动识别为 already_claimed，不报错）
+node dist/cli.js checkin --all             # 所有账号轮流签到（自动间隔限流）
+node dist/cli.js quota                     # 查询剩余积分
+node dist/cli.js models                    # 查询可用模型列表
 
-# 全量
-WB_SIGNER_FULL_EXTRACT=1 node dist/cli.js setup --force
+# 开启后台保活（默认开启在线心跳，可加 --checkin 开启每日自动签到，--hour 指定小时）
+node dist/cli.js keepalive on --checkin --hour 9
 ```
 
-> 说明：每次解包成功后程序都会自动删除 `downloads/` 下对应的 zip 安装包，以节省磁盘空间。
+签到业务码处理：对齐服务端真实响应——`0` 领取成功、`1001`/`10001` 今天已签到、`1002` 不符合资格、`1003` 活动已结束（已签到时服务端会返回 HTTP 400 + `code:10001`，网关会正常解析为 `already_claimed`）。
 
-## 在你的代码里调用（JS / TS 库方式）
+### 3. 签名导出服务（供票）
 
-直接 require 项目根目录（`package.json` 的 `main` 指向 `dist/core.js`）：
+签名服务会在需要时自动拉起，也可以手动管理：
+
+```bash
+node dist/cli.js start      # 启动官方签名宿主（预热首票）
+node dist/cli.js token      # 输出一个纯 x-device-token 签名（stdout 纯字符串）
+node dist/cli.js token --fresh  # 强制新出一张
+node dist/cli.js stop       # 停止签名宿主
+node dist/cli.js status     # 查看状态
+```
+
+环境变量 `WB_SIGNER_FULL_EXTRACT` 控制 zip 解包方式：
+- 默认（不设）：**选择性解包**（7z 只抽必需文件，约 264MB）；
+- `1` 或 `true`：**全量解包**（约 1.4GB）。
+- 解包成功后**自动删除下载的 zip**；切换模式会自动重解压并重启签名服务。
+
+PowerShell 切全量示例：`$env:WB_SIGNER_FULL_EXTRACT="1"; node dist/cli.js setup --force`
+
+### 4. 启动统一网关服务（对外提供本地 HTTP API）
+
+```bash
+node dist/cli.js gateway-start    # 后台常驻启动（随机 127.0.0.1 端口 + 随机口令）
+node dist/cli.js gateway-status   # 查看网关与签名服务状态
+node dist/cli.js gateway-stop     # 停止网关
+# 或前台运行（适合调试 / Docker）：
+node dist/cli.js serve
+```
+
+网关监听信息写在 `state/gateway.json`（含 `port` 与本地口令 `token`，文件权限收紧，**勿外发**）。所有接口要求 `Authorization: Bearer <token>`，拒绝网页 `Origin` 与非本机 Host。
+
+## 网关 HTTP 接口一览
+
+| 接口 | 说明 |
+|---|---|
+| `GET /health` | 网关健康检查 |
+| `GET /sign`（或 `/token`） | 输出签名 `{ ok, signature, cached }`（`?fresh=1` 强制新票） |
+| `POST /accounts/login` | 发起 SSO 登录，返回 `{ loginId, authUrl }`（body `{"openBrowser":true}` 自动开浏览器） |
+| `GET /accounts/login/:loginId` | 查询登录进度（`pending` / `done` / `error`） |
+| `POST /accounts/import` | 导入桌面 WorkBuddy 登录态 |
+| `GET /accounts` | 列出已保存账号元数据与保活配置（不含 token） |
+| `POST /accounts/:uid/refresh` | 手动刷新 token（导入共享会话有保护确认） |
+| `POST /accounts/:uid/auto-refresh` | 开启/关闭该会话自动刷新 token（body `{"enabled":true}`） |
+| `POST /accounts/:uid/checkin`（或 GET） | 领取签到 / 查询签到状态 |
+| `POST /accounts/:uid/keepalive`（或 GET） | 设置/查询保活（`enabled`, `heartbeat`, `autoCheckin`, `checkinHour`） |
+| `GET /accounts/:uid/quota` | 查询账号积分 |
+| `GET /v1/models` | OpenAI 格式模型列表（`?account=<uid>` 可选指定账号） |
+| `POST /v1/chat/completions` | OpenAI 兼容对话（支持 `stream: true` 与 `stream: false`，支持 `tools`） |
+
+指定账号方式：`?account=<uid>`、请求头 `x-account-id: <uid>` 或请求体 `"account": "<uid>"`；只有一个账号时自动选用。
+
+### 用 OpenAI SDK / 兼容客户端接入示例
 
 ```js
-const { getToken } = require('./dist/core');
+import OpenAI from 'openai';
+import fs from 'node:fs';
 
-(async () => {
-  const { signature } = await getToken();        // 未启动会自动启动服务，并返回缓存票
-  console.log(signature);                        // v3:... 开头的真实签名
-})();
+const info = JSON.parse(fs.readFileSync('state/gateway.json', 'utf8'));
+const client = new OpenAI({ baseURL: `${info.endpoint}/v1`, apiKey: info.token });
+
+const resp = await client.chat.completions.create({
+  model: 'deepseek-v4.1-flash',
+  messages: [{ role: 'user', content: '你好' }],
+});
+console.log(resp.choices[0].message.content);
 ```
 
-命令行管道方式（stdout 只有纯签名）：
-```bash
-SIG="$(node dist/cli.js token)"
+## 库调用
+
+```js
+const {
+  getToken, buildHeaders,
+  loginInteractive, importDesktopSession, refreshSession,
+  dailyCheckin, getCheckinStatus, keepAlive, startGateway,
+} = require('./dist/core');
 ```
 
-## 直接调用本地 HTTP 接口
+## 安全与使用边界
 
-服务启动后连接信息写入 `state/endpoint.json`（含 `port` 和本地随机口令 `token`，**不要外发**）：
-
-```bash
-# 取签名（?fresh=1 可强制新票）
-curl -H "Authorization: Bearer $(node -e "console.log(require('./state/endpoint.json').token)")" \
-  "http://127.0.0.1:$(node -e "console.log(require('./state/endpoint.json').port)")/sign"
-
-# 健康检查
-curl -H "Authorization: Bearer $(node -e "console.log(require('./state/endpoint.json').token)")" \
-  "http://127.0.0.1:$(node -e "console.log(require('./state/endpoint.json').port)")/health"
-```
-
-接口约定：
-- `GET /sign`（或 `/token`）→ `{ ok: true, signature, cached, ageMs }`
-- `GET /health` → `{ ok: true, pid, channelId, productVersion, ... }`
-- `POST /shutdown` → 停止服务
-- 无口令返回 `401`；带 `Origin` 头返回 `403`。
-
-## 使用注意
-
-- 导出的签名只包含本机设备画像，**不包含你的 WorkBuddy 账号 token**。
-- 将签名用于请求 `workbuddy.cn` 时，请匹配 `109144` 对应的 Windows 桌面身份头（含 `content-encoding: gzip`），与供票进程保持**同一公网出口 IP**，并避免同一设备画像给多个账号并发共用。
+- 登录态使用本地随机 AES-256-GCM 密钥加密存储在 `state/sessions/<uid>.json`，密钥在 `state/.master-key`，两者均在 `state/` 下且被 `.gitignore` 忽略（不入库）。
+- 同一台物理硬件导出的设备画像对应同一套硬件标识，避免一张设备票同时供多个不相关账号高并发调用。
+- 业务请求请控制频率与并发；网关遇到 APISIX HTML 裸 401 时不会盲刷 refreshToken。
 
 ## 语义化版本发版与 GitHub Actions
 
-仓库使用 **GitHub Actions**（工作流位于 `.github/workflows/`）和语义化版本控制（SemVer `vMAJOR.MINOR.PATCH`）：
+- `.github/workflows/ci.yml`：push / PR 自动编译检查与打包检查。
+- `.github/workflows/release.yml`：推送 `v*.*.*` 标签触发，用 GitHub 内置 `GITHUB_TOKEN` 自动编译 `dist`、`npm pack` 并创建 Release 上传 `workbuddy-gateway-<版本>.tgz`。
 
-- `ci.yml`：每次 push 到 `main` 或 Pull Request 触发，只做 `npm ci`、TypeScript 编译、CLI 冒烟检查和 `npm pack` 检查。
-- `release.yml`：仅推送 `v*.*.*` 标签时触发，执行 `scripts/release.mjs`：
-  1. 校验标签是否为合法 SemVer（非 SemVer 标签自动跳过）；
-  2. 强制校验标签与 `package.json` 的 `version` 完全一致（不一致则报错拒绝发版）；
-  3. `npm pack`（自动 `prepack` 编译最新 `dist`）打出发布包；
-  4. 在 GitHub 创建对应 Release 并上传 `wb-signer-<版本>.tgz` 资产。
-
-发版使用 GitHub Actions 内置的 `secrets.GITHUB_TOKEN`（工作流已声明 `permissions: contents: write`），**无需手动配置额外 token**。
-
-### 日常发版步骤
-
-确保本地工作区干净且已提交，按改动类型选择语义化递增级别：
+发版命令：
 
 ```bash
-# 修复 bug：1.0.0 -> 1.0.1；新功能向后兼容：1.0.0 -> 1.1.0；不兼容变更：1.0.0 -> 2.0.0
-npm version patch        # 或 minor / major（自动更新 package.json、提交 commit 并打 vX.Y.Z 注解标签）
-
-git push origin main --follow-tags   # 推送 main 和标签，自动触发 CI 发版
-```
-
-推送 SemVer 标签后，GitHub 仓库的 Releases 页面会自动出现该版本及编译好的 `dist` 发布包。
-
-## 生成配套请求头（`buildHeaders`）
-
-`dist/headers.js`（也已通过 `core` 重新导出）提供纯函数 `buildHeaders`，按官方桌面抓包的内部关联规则生成完整请求头：
-
-- `kind: 'rest'`（默认非对话业务接口）：生成 11 个通用头（含 `x-device-token`、`x-user-id`、`x-domain`、`x-request-id`、`user-agent` 等）。
-- `kind: 'chat'`（默认）：生成完整 **44 个**官方对话请求头（含会话 ID 五件套、`x-agent-*`、`x-stainless-*`、`x-userinfo`、trace/b3 与 `baggage`）。
-  - 传入同一个 `conversationId` 可以串联多轮对话（每轮会自动生成新的 `conversationRequestId` 和 `messageId`）。
-  - `gzip: true`（默认）会加 `content-encoding: gzip`，发送时请把请求体用 gzip 压缩后再传；不需要压缩可传 `gzip: false`。
-  - 企业账号可传 `enterpriseId` 自动加 `x-enterprise-id` / `x-tenant-id`。
-
-示例：
-
-```js
-const { buildHeaders, getToken } = require('D:/WorkBuddy/wb-signer');
-// 需自行提供登录态里的 accessToken 和 uid（仅本机使用，勿外泄）
-const deviceToken = (await getToken()).signature;
-const h = buildHeaders({ kind: 'chat', accessToken, userId: uid, deviceToken, gzip: true });
+npm version patch   # 或 minor / major
+git push origin main --follow-tags
 ```

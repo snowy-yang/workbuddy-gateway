@@ -1,10 +1,11 @@
 {
-  "name": "wb-signer",
-  "version": "1.1.0",
-  "description": "Standalone WorkBuddy x-device-token exporter using official SDK (TypeScript source + compiled JS)",
+  "name": "workbuddy-gateway",
+  "version": "2.0.0",
+  "description": "WorkBuddy gateway: official x-device-token signing, login/session lifecycle, daily check-in/keepalive and OpenAI-compatible API",
   "type": "commonjs",
   "main": "dist/core.js",
   "bin": {
+    "workbuddy-gateway": "dist/cli.js",
     "wb-signer": "dist/cli.js"
   },
   "scripts": {
@@ -29,10 +30,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/snowy-yang/WorkBuddySigner.git"
+    "url": "git+https://github.com/snowy-yang/workbuddy-gateway.git"
   },
-  "homepage": "https://github.com/snowy-yang/WorkBuddySigner#readme",
+  "homepage": "https://github.com/snowy-yang/workbuddy-gateway#readme",
   "bugs": {
-    "url": "https://github.com/snowy-yang/WorkBuddySigner/issues"
+    "url": "https://github.com/snowy-yang/workbuddy-gateway/issues"
   }
 }

@@ -370,5 +370,29 @@ export async function status(): Promise<void> {
   }
 }
 
+
 export { buildHeaders, uuidV7Hex } from './headers';
 export type { HeaderOptions } from './headers';
+export {
+  loadSession,
+  listSessions,
+  saveSession,
+  deleteSession,
+  toPublicAccount,
+  createLoginTask,
+  getLoginTask,
+  loginInteractive,
+  importDesktopSession,
+  refreshSession,
+  setAutoRefresh,
+} from './session';
+export type { StoredSession, PublicAccountInfo, LoginTask } from './session';
+export {
+  listModels,
+  getQuota,
+  getCheckinStatus,
+  dailyCheckin,
+  keepAlive,
+  chatUpstream,
+} from './account';
+export { startGateway, aggregateSseToChatCompletion, GATEWAY_ENDPOINT_FILE } from './gateway';

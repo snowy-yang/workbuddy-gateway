@@ -25,7 +25,7 @@ if (!token) {
   process.exit(1);
 }
 
-const repo = process.env.GITHUB_REPOSITORY || 'snowy-yang/WorkBuddySigner';
+const repo = process.env.GITHUB_REPOSITORY || 'snowy-yang/workbuddy-gateway';
 const apiBase = 'https://api.github.com';
 const authHeaders = {
   Authorization: `Bearer ${token}`,
@@ -60,7 +60,7 @@ if (releaseRes.status === 200) {
   console.log(`创建 GitHub Release ${tag} ...`);
   releaseRes = await api(`${apiBase}/repos/${repo}/releases`, 'POST', JSON.stringify({
     tag_name: tag,
-    name: `wb-signer ${tag}`,
+    name: `${pkg.name} ${tag}`,
     body: `由 GitHub Actions 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README。解压后在包目录执行 \`npm install --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
     draft: false,
     prerelease: tag.includes('-'),
