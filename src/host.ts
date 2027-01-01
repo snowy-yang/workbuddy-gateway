@@ -198,6 +198,12 @@ async function handleUpstream(req: http.IncomingMessage, res: http.ServerRespons
       outHeaders[k] = upRes.rawHeaders[i + 1];
     }
 
+    stream.on('error', () => {
+      if (!res.writableEnded) res.destroy();
+    });
+    upRes.on('error', () => {
+      if (!res.writableEnded) res.destroy();
+    });
     res.writeHead(upRes.statusCode || 200, outHeaders);
     stream.pipe(res);
   });

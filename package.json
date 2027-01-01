@@ -1,15 +1,13 @@
 {
   "name": "workbuddy-gateway",
-  "version": "2.3.0",
-  "description": "WorkBuddy gateway: official x-device-token signing, login/session lifecycle, daily check-in/keepalive and OpenAI-compatible API",
+  "version": "3.0.0",
+  "description": "WorkBuddy gateway service: official x-device-token signing, login/session lifecycle, daily check-in/keepalive and OpenAI-compatible API",
+  "private": true,
   "type": "commonjs",
   "main": "dist/core.js",
-  "bin": {
-    "workbuddy-gateway": "dist/cli.js",
-    "wb-signer": "dist/cli.js"
-  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test",
     "start": "node dist/cli.js start",
     "token": "node dist/cli.js token",
     "status": "node dist/cli.js status",

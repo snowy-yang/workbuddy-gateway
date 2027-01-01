@@ -7,7 +7,7 @@ import * as http from 'node:http';
 import * as crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { ROOT, getToken } from './core';
+import { ROOT, STATE_DIR, getToken } from './core';
 import {
   toPublicAccount,
   listSessions,
@@ -28,7 +28,8 @@ import {
 } from './account';
 import { resolveConversation } from './conversation';
 
-export const GATEWAY_ENDPOINT_FILE = path.join(ROOT, 'state', 'gateway.json');
+export const GATEWAY_ENDPOINT_FILE = path.join(STATE_DIR, 'gateway.json');
+export const GATEWAY_CLIENT_FILE = path.join(STATE_DIR, 'gateway-client.json');
 
 export interface GatewayInfo {
   pid: number;
@@ -151,9 +152,15 @@ export function aggregateSseToChatCompletion(sseText: string, fallbackModel: str
   };
 }
 
-export async function startGateway(options: { port?: number } = {}): Promise<GatewayRuntime> {
-  fs.mkdirSync(path.join(ROOT, 'state'), { recursive: true });
-  const authToken = crypto.randomBytes(32).toString('base64url');
+export async function startGateway(options: { port?: number; token?: string } = {}): Promise<GatewayRuntime> {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  let savedClient: { port?: number; token?: string } = {};
+  try { savedClient = JSON.parse(fs.readFileSync(GATEWAY_CLIENT_FILE, 'utf8')); } catch {}
+  // 本地口令默认跨重启复用，保证下游 OpenAI 客户端配置的 apiKey 不失效
+  const authToken = options.token
+    || (process.env.WB_GATEWAY_TOKEN || '').trim()
+    || savedClient.token
+    || crypto.randomBytes(32).toString('base64url');
 
   let pkgVersion = '0.0.0';
   try { pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || pkgVersion; } catch {}
@@ -332,8 +339,15 @@ export async function startGateway(options: { port?: number } = {}): Promise<Gat
         });
         if (upstream.status !== 200 || !upstream.body) {
           const text = await upstream.text();
-          res.writeHead(upstream.status || 502, { 'content-type': upstream.headers.get('content-type') || 'application/json' });
-          res.end(text);
+          let outBody = text;
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && !parsed.error && (parsed.msg || parsed.message)) {
+              outBody = JSON.stringify({ error: { message: String(parsed.msg || parsed.message), type: 'upstream_error', code: parsed.code ?? upstream.status } });
+            }
+          } catch {}
+          res.writeHead(upstream.status || 502, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(outBody);
           return;
         }
 
@@ -377,15 +391,25 @@ export async function startGateway(options: { port?: number } = {}): Promise<Gat
 
       sendJson(res, 404, { ok: false, error: 'not_found' });
     } catch (e) {
-      sendJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      const msg = e instanceof Error ? e.message : String(e);
+      const pathname = String(req.url || '').split('?')[0];
+      if (pathname.startsWith('/v1/')) sendOpenAIError(res, 502, msg, 'upstream_error');
+      else sendJson(res, 500, { ok: false, error: msg });
     }
   });
 
-  const port = options.port ?? Number(process.env.WB_GATEWAY_PORT || 0);
-  await new Promise<void>((resolve, reject) => {
+  const desiredPort = options.port ?? Number(process.env.WB_GATEWAY_PORT || savedClient.port || 17893);
+  const tryListen = (p: number): Promise<void> => new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve());
+    server.listen(p, '127.0.0.1', () => resolve());
   });
+  try {
+    await tryListen(desiredPort);
+  } catch (e: any) {
+    if (e?.code !== 'EADDRINUSE' || desiredPort === 0) throw e;
+    // 上次端口被别的程序占用时退回随机端口，并写回配置
+    await tryListen(0);
+  }
 
   const actualPort = (server.address() as { port: number }).port;
   const info: GatewayInfo = {
@@ -398,6 +422,7 @@ export async function startGateway(options: { port?: number } = {}): Promise<Gat
   const tmp = GATEWAY_ENDPOINT_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(info, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, GATEWAY_ENDPOINT_FILE);
+  fs.writeFileSync(GATEWAY_CLIENT_FILE, JSON.stringify({ port: actualPort, token: authToken }, null, 2), { mode: 0o600 });
 
   return {
     server,

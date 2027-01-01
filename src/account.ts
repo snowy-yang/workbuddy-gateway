@@ -5,8 +5,8 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
 import { buildHeaders, HeaderKind } from './headers';
-import { getToken, ROOT } from './core';
-import { httpsFetch } from './transport';
+import { getToken, STATE_DIR } from './core';
+import { upstreamFetch, shouldRouteViaOfficialHost, isStandaloneSigner } from './transport';
 import { getElectronUserAgent } from './profile';
 import { loadSession, listSessions, refreshSession, StoredSession } from './session';
 
@@ -77,72 +77,87 @@ function buildAccountHeaders(
   return h;
 }
 
+function isAuthInvalidCode(code: unknown, text: string): boolean {
+  return code === 401 || code === 12153 || text.includes('invalid_token');
+}
+
 export async function callAccountApi(uid: string, opts: ApiCallOptions): Promise<ApiCallResult> {
   const payload = opts.body !== undefined ? opts.body : (opts.method === 'POST' ? {} : undefined);
   const kind = opts.kind || inferHeaderKind(opts.apiPath);
   const useGzip = opts.gzip ?? kind === 'chat';
-  const deviceToken = await getDeviceTokenRequired();
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
     if (!session) throw new Error(`账号会话不存在: ${uid}`);
+    const url = `https://${session.domain || 'www.workbuddy.cn'}${opts.apiPath}`;
+    const viaHost = shouldRouteViaOfficialHost(url);
+    const deviceToken = viaHost ? undefined : await getDeviceTokenRequired();
 
-    const h = buildAccountHeaders(session, deviceToken, kind, useGzip, payload !== undefined, opts.extraHeaders);
+    const h = buildAccountHeaders(session, deviceToken || '', kind, useGzip, payload !== undefined, opts.extraHeaders);
+    if (deviceToken) h['x-device-token'] = deviceToken;
     const bodyBuf = payload !== undefined ? (useGzip ? zlib.gzipSync(Buffer.from(JSON.stringify(payload))) : Buffer.from(JSON.stringify(payload))) : undefined;
 
     const isChat = opts.apiPath === '/v2/chat/completions';
-    const res = await httpsFetch(`https://${session.domain || 'www.workbuddy.cn'}${opts.apiPath}`, {
+    const res = await upstreamFetch(url, {
       method: opts.method,
       headers: h,
       body: bodyBuf,
       timeoutMs: isChat ? 300_000 : 30_000,
     });
 
+    const text = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+
     if (res.status === 401) {
-      const text = await res.text();
       // APISIX HTML 裸 401：边缘网关拦截，绝不花一次性 refreshToken 换票
       if (!text.trim().startsWith('{')) {
         return { status: 401, ok: false, kind: 'gateway_401', text: text.slice(0, 300) };
       }
-      let code: any = null;
-      let msg = '';
-      try { const j = JSON.parse(text); code = j.code; msg = String(j.msg || j.message || ''); } catch {}
-      if (attempt === 0 && session.autoRefresh && (code === 401 || text.includes('invalid_token'))) {
-        try {
-          await refreshSession(uid, { force: true });
-          continue; // 刷新成功后重试一次
-        } catch (e) {
-          return { status: 401, ok: false, kind: 'auth_failed', text: `refresh failed: ${e instanceof Error ? e.message : String(e)}` };
-        }
-      }
-      return { status: 401, ok: false, kind: 'auth_failed', json: code !== null ? { code, msg } : undefined, text: text.slice(0, 300) };
     }
 
-    const text = await res.text();
-    const contentType = res.headers.get('content-type') || '';
+    let json: any = null;
+    try { json = JSON.parse(text); } catch {}
+
+    const is401Json = res.status === 401 && text.trim().startsWith('{');
+    if (is401Json || isAuthInvalidCode(json?.code, json ? text : '')) {
+      if (attempt === 0 && session.autoRefresh) {
+        try {
+          await refreshSession(uid, { force: true });
+          continue;
+        } catch (e) {
+          return { status: res.status, ok: false, kind: 'auth_failed', text: `refresh failed: ${e instanceof Error ? e.message : String(e)}` };
+        }
+      }
+      return { status: res.status, ok: false, kind: 'auth_failed', json: json ? { code: json.code, msg: json.msg || json.message } : undefined, text: text.slice(0, 300) };
+    }
+
     if (isChat || contentType.includes('text/event-stream')) {
       return { status: res.status, ok: res.ok, kind: res.ok ? 'ok' : 'http_error', text };
     }
-    try {
-      const json = JSON.parse(text);
-      return { status: res.status, ok: res.ok && (json.code === undefined || json.code === 0), kind: res.ok ? 'ok' : 'http_error', json, text };
-    } catch {
-      return { status: res.status, ok: res.ok, kind: res.ok ? 'ok' : 'http_error', text };
+    if (json) {
+      const bizOk = json.code === undefined || json.code === 0;
+      const ok = res.ok && bizOk;
+      return { status: res.status, ok, kind: ok ? 'ok' : 'http_error', json, text };
     }
+    return { status: res.status, ok: res.ok, kind: res.ok ? 'ok' : 'http_error', text };
   }
   throw new Error('unreachable');
 }
 
-/** 流式模型上游调用：经官方 WorkBuddy-app.exe 宿主的 /upstream 用官方 https 栈发出，返回 Response */
+/** 流式模型上游调用：official 走官方进程 BoringSSL 栈 + 原生票，standalone 走 https 直连；返回 SSE Response */
 export async function chatUpstream(uid: string, upstreamBody: Record<string, unknown>, conv?: ChatConversationContext): Promise<Response> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
     if (!session) throw new Error(`账号会话不存在: ${uid}`);
+    const url = `https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`;
+    const viaHost = shouldRouteViaOfficialHost(url);
+    const deviceToken = viaHost ? '' : await getDeviceTokenRequired();
     const h = buildHeaders({
       kind: 'chat',
       accessToken: session.accessToken,
       userId: session.uid,
       enterpriseId: session.enterpriseId,
+      deviceToken: deviceToken || undefined,
       domain: session.domain || 'www.workbuddy.cn',
       gzip: true,
       hasBody: true,
@@ -152,22 +167,11 @@ export async function chatUpstream(uid: string, upstreamBody: Record<string, unk
     });
     const bodyBuf = zlib.gzipSync(Buffer.from(JSON.stringify(upstreamBody)));
 
-    // 宿主进程内直接出真设备票并用官方 https 发出；宿主返回的状态码/头/SSE 流原样回传
-    const { startService } = require('./core') as { startService: (force?: boolean) => Promise<{ endpoint: string; token: string }> };
-    const svc = await startService(false);
-    const res = await fetch(`${svc.endpoint}/upstream`, {
+    const res = await upstreamFetch(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${svc.token}`,
-      },
-      body: JSON.stringify({
-        url: `https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`,
-        method: 'POST',
-        headers: h,
-        bodyBase64: bodyBuf.toString('base64'),
-      }),
-      signal: AbortSignal.timeout(600_000),
+      headers: h,
+      body: bodyBuf,
+      timeoutMs: 600_000,
     });
 
     if (res.status === 401) {
@@ -177,17 +181,23 @@ export async function chatUpstream(uid: string, upstreamBody: Record<string, unk
       }
       let code: any = null;
       try { code = JSON.parse(text).code; } catch {}
-      if (attempt === 0 && session.autoRefresh && (code === 401 || text.includes('invalid_token'))) {
+      if (attempt === 0 && session.autoRefresh && isAuthInvalidCode(code, text)) {
         await refreshSession(uid, { force: true }).catch(() => null);
         continue;
       }
       return new Response(text, { status: 401, headers: { 'content-type': 'application/json; charset=utf-8' } });
     }
 
-    // 上游有时 HTTP 200 但返回 JSON 错误体
     const ct = res.headers.get('content-type') || '';
     if (res.status !== 200 || ct.includes('application/json')) {
       const text = await res.text();
+      try {
+        const j = JSON.parse(text);
+        if (attempt === 0 && session.autoRefresh && isAuthInvalidCode(j?.code, '')) {
+          await refreshSession(uid, { force: true }).catch(() => null);
+          continue;
+        }
+      } catch {}
       return new Response(text, { status: res.status === 200 ? 502 : res.status, headers: { 'content-type': ct.includes('application/json') ? ct : 'application/json; charset=utf-8' } });
     }
     return res;
@@ -320,7 +330,7 @@ export async function dailyCheckin(uid: string): Promise<CheckinClaimResult> {
 
 // ---------------- 在线心跳与设备上报 ----------------
 
-const REPORT_MARKERS_FILE = path.join(ROOT, 'state', 'device-report.json');
+const REPORT_MARKERS_FILE = path.join(STATE_DIR, 'device-report.json');
 
 function loadReportMarkers(): Record<string, number> {
   try { return JSON.parse(fs.readFileSync(REPORT_MARKERS_FILE, 'utf8')); } catch { return {}; }
@@ -349,12 +359,14 @@ function encodeDeviceName(raw: string): string {
 }
 
 async function pluginPost(s: StoredSession, apiPath: string, timeoutMs = 15000, isReport = false): Promise<Response> {
-  const deviceToken = await getDeviceTokenRequired();
+  const url = `https://${s.domain || 'www.workbuddy.cn'}${apiPath}`;
+  const viaHost = shouldRouteViaOfficialHost(url);
+  const deviceToken = viaHost ? '' : await getDeviceTokenRequired();
   const headers = buildHeaders({
     kind: 'rest',
     accessToken: s.accessToken,
     userId: s.uid,
-    deviceToken,
+    deviceToken: deviceToken || undefined,
     domain: s.domain || 'www.workbuddy.cn',
     enterpriseId: s.enterpriseId,
     hasBody: true,
@@ -364,7 +376,7 @@ async function pluginPost(s: StoredSession, apiPath: string, timeoutMs = 15000, 
     headers['X-Channel-Device-Id'] = s.deviceId;
     headers['X-Device-Name'] = encodeDeviceName(s.deviceName || '');
   }
-  return httpsFetch(`https://${s.domain || 'www.workbuddy.cn'}${apiPath}`, {
+  return upstreamFetch(url, {
     method: 'POST',
     headers,
     body: '{}',
@@ -421,6 +433,8 @@ interface RuntimeState {
   nextHeartbeatAt: number;
   presenceReported: boolean;
   failures?: number;
+  needsReauth?: boolean;
+  authFailedToken?: string;
   lastHeartbeatAt?: number;
   lastHeartbeatStatus?: number;
   lastHeartbeatNextSec?: number | null;
@@ -430,7 +444,7 @@ interface RuntimeState {
   lastCheckinResult?: string;
 }
 
-const KA_FILE = path.join(ROOT, 'state', 'keepalive.json');
+const KA_FILE = path.join(STATE_DIR, 'keepalive.json');
 
 function loadKaConfigs(): Record<string, KeepAliveConfig> {
   if (!fs.existsSync(KA_FILE)) return {};
@@ -447,6 +461,8 @@ class KeepAliveScheduler {
   private runtimes = new Map<string, RuntimeState>();
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private nextRuntimeUpdateCheckAt = Date.now() + 10 * 60_000;
+  private runtimeUpdateRunning = false;
 
   start(): void {
     if (this.timer) return;
@@ -477,6 +493,7 @@ class KeepAliveScheduler {
         lastHeartbeatNextSec: rt.lastHeartbeatNextSec ?? null,
         lastCheckinDate: rt.lastCheckinDate || null,
         lastCheckinResult: rt.lastCheckinResult || null,
+        needsReauth: Boolean(rt.needsReauth),
       } : null,
     };
   }
@@ -529,7 +546,16 @@ class KeepAliveScheduler {
           }
         }
 
-        // 2) 在线心跳（按服务端 next_heartbeat_seconds 排下次；失败按官方 30s*2^n 指数退避至 5 分钟封顶）
+        // 2) 在线心跳（401 标记 needsReauth 并长退避，不再高频刷无效 token；重新登录/换 token 后自动恢复）
+        if (cfg.heartbeat) {
+          const cur0 = loadSession(s.uid);
+          if (cur0 && rt.needsReauth && rt.authFailedToken && cur0.accessToken !== rt.authFailedToken) {
+            rt.needsReauth = false;
+            rt.authFailedToken = undefined;
+            rt.failures = 0;
+            rt.nextHeartbeatAt = now;
+          }
+        }
         if (cfg.heartbeat && now >= rt.nextHeartbeatAt) {
           const cur = loadSession(s.uid);
           if (cur) {
@@ -540,11 +566,31 @@ class KeepAliveScheduler {
             rt.lastHeartbeatAt = Date.now();
             rt.lastHeartbeatStatus = hb.status;
             rt.lastHeartbeatNextSec = hb.nextSeconds;
-            if (hb.status === 404 || hb.status === 501) {
+            if (hb.status === 401) {
+              rt.needsReauth = true;
+              rt.authFailedToken = cur.accessToken;
+              let recovered = false;
+              if (cur.autoRefresh) {
+                await refreshSession(s.uid, { force: false }).catch(() => null);
+                const after = loadSession(s.uid);
+                if (after && after.accessToken !== cur.accessToken) {
+                  recovered = true;
+                  rt.needsReauth = false;
+                  rt.authFailedToken = undefined;
+                  rt.failures = 0;
+                  rt.nextHeartbeatAt = Date.now() + 15_000;
+                }
+              }
+              if (!recovered) {
+                // 不反复打无效 401：6 小时后再探测一次（若 token 变更上面已立即恢复）
+                rt.nextHeartbeatAt = Date.now() + 6 * 3600_000;
+              }
+            } else if (hb.status === 404 || hb.status === 501) {
               rt.failures = 0;
               rt.nextHeartbeatAt = now + 30 * 60_000;
             } else if (hb.status === 200 || hb.status === 204) {
               rt.failures = 0;
+              rt.needsReauth = false;
               rt.nextHeartbeatAt = now + (hb.nextSeconds || 30) * 1000;
             } else {
               rt.failures = (rt.failures || 0) + 1;
@@ -580,6 +626,32 @@ class KeepAliveScheduler {
               rt.lastCheckinResult = `签到异常: ${e instanceof Error ? e.message : String(e)}`;
             }
           }
+        }
+      }
+
+      // 4) 每日低频检查官方运行时版本（仅 official 模式）：发现新版自动解包并重启签名宿主
+      if (
+        !isStandaloneSigner()
+        && process.env.WB_AUTO_UPDATE_RUNTIME !== '0'
+        && now >= this.nextRuntimeUpdateCheckAt
+        && !this.runtimeUpdateRunning
+      ) {
+        this.runtimeUpdateRunning = true;
+        try {
+          const { fetchLatestMeta, setupRuntime, CURRENT_FILE } = require('./core') as any;
+          const meta = await fetchLatestMeta();
+          const cur = fs.existsSync(CURRENT_FILE) ? JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8')) : null;
+          this.nextRuntimeUpdateCheckAt = Date.now() + (22 + Math.random() * 4) * 3600_000;
+          if (!cur || cur.version !== meta.version) {
+            process.stderr.write(`[update] 检测到官方新版本 ${meta.version}（本地 ${cur?.version || '无'}），自动解包更新...\n`);
+            await setupRuntime(false);
+            process.stderr.write(`[update] 官方运行时更新完成: ${meta.version}\n`);
+          }
+        } catch (e) {
+          this.nextRuntimeUpdateCheckAt = Date.now() + 6 * 3600_000;
+          process.stderr.write(`[update] 检查官方新版本失败: ${e instanceof Error ? e.message : String(e)}\n`);
+        } finally {
+          this.runtimeUpdateRunning = false;
         }
       }
     } finally {

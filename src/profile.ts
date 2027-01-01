@@ -22,19 +22,16 @@ const FALLBACK: ClientProfile = {
   sourceVersion: 'fallback',
 };
 
-function resolveRoot(): string {
-  return path.resolve(__dirname, '..');
-}
+import { STATE_DIR, RUNTIME_ROOT } from './paths';
 
 function loadProfileCachePath(): string {
-  return path.join(resolveRoot(), 'state', 'client-profile.json');
+  return path.join(STATE_DIR, 'client-profile.json');
 }
 
 let memCache: { sourceVersion: string; profile: ClientProfile } | null = null;
 
 export function getClientProfile(): ClientProfile {
-  const root = resolveRoot();
-  const currentFile = path.join(root, 'runtime', 'current.json');
+  const currentFile = path.join(RUNTIME_ROOT, 'current.json');
   let cur: any = null;
   try { cur = JSON.parse(fs.readFileSync(currentFile, 'utf8')); } catch {}
 

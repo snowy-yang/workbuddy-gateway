@@ -32,10 +32,10 @@ export function getSignerMode(): SignerMode {
   return String(process.env.WB_SIGNER_MODE || '').trim().toLowerCase() === 'standalone' ? 'standalone' : 'official';
 }
 
-export const ROOT = path.resolve(__dirname, '..');
-export const RUNTIME_ROOT = path.join(ROOT, 'runtime');
-export const DOWNLOAD_DIR = path.join(ROOT, 'downloads');
-export const STATE_DIR = path.join(ROOT, 'state');
+import { PKG_ROOT, DATA_DIR, STATE_DIR, RUNTIME_ROOT, DOWNLOAD_DIR } from './paths';
+
+export const ROOT = PKG_ROOT;
+export { DATA_DIR, STATE_DIR, RUNTIME_ROOT, DOWNLOAD_DIR };
 export const ENDPOINT_FILE = path.join(STATE_DIR, 'endpoint.json');
 export const CURRENT_FILE = path.join(RUNTIME_ROOT, 'current.json');
 export const HOST_JS = path.join(__dirname, 'host.js');

@@ -4,7 +4,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { setupRuntime, startService, stopService, getToken, status, ROOT } from './core';
+import { setupRuntime, startService, stopService, getToken, status, STATE_DIR, DATA_DIR } from './core';
 import {
   loadSession,
   listSessions,
@@ -14,7 +14,7 @@ import {
   refreshSession,
 } from './session';
 import { getQuota, listModels, getCheckinStatus, dailyCheckin, keepAlive } from './account';
-import { startGateway, GATEWAY_ENDPOINT_FILE } from './gateway';
+import { startGateway, GATEWAY_ENDPOINT_FILE, GATEWAY_CLIENT_FILE } from './gateway';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -176,12 +176,13 @@ async function main(): Promise<void> {
         console.log(`网关已在运行: http://127.0.0.1:${info.port} (PID=${info.pid})`);
         return;
       }
-      fs.mkdirSync(path.join(ROOT, 'state'), { recursive: true });
+      fs.mkdirSync(STATE_DIR, { recursive: true });
       fs.rmSync(GATEWAY_ENDPOINT_FILE, { force: true });
-      const logPath = path.join(ROOT, 'state', 'gateway.log');
+      if (flags.has('--rotate-token')) fs.rmSync(GATEWAY_CLIENT_FILE, { force: true });
+      const logPath = path.join(STATE_DIR, 'gateway.log');
       const logFd = fs.openSync(logPath, 'a');
       const child = spawn(process.execPath, [path.join(__dirname, 'gateway.js')], {
-        cwd: ROOT,
+        cwd: DATA_DIR,
         env: { ...process.env },
         detached: true,
         windowsHide: true,
@@ -251,7 +252,7 @@ async function main(): Promise<void> {
 
 【统一 HTTP 网关】
   serve                    前台运行网关（适合 Docker/调试）
-  gateway-start | gateway-stop | gateway-status   后台启停与状态查看
+  gateway-start [--rotate-token] | gateway-stop | gateway-status   后台启停与状态查看（端口与口令跨重启保持）
   网关接口：/sign、/accounts/*、/v1/models、/v1/chat/completions（均走 127.0.0.1 + Bearer 口令）`);
   }
 }

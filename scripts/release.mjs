@@ -61,7 +61,7 @@ if (releaseRes.status === 200) {
   releaseRes = await api(`${apiBase}/repos/${repo}/releases`, 'POST', JSON.stringify({
     tag_name: tag,
     name: `${pkg.name} ${tag}`,
-    body: `由 GitHub Actions 自动构建发布的版本 ${tag}。\n\n附件 \`${tarball}\` 内含编译好的 \`dist/\`、package.json 与 README。解压后在包目录执行 \`npm install --omit=dev\` 即可运行（运行依赖仅 7zip-bin）。`,
+    body: `由 GitHub Actions 自动构建并测试发布的网关服务版本 ${tag}。\n\n部署方式：在目标目录解压 \`${tarball}\`（\`tar -xzf ${tarball}\`），进入 \`package/\` 执行 \`npm install --omit=dev\`（运行依赖仅 7zip-bin），然后用 \`node dist/cli.js gateway-start\` 启动本地网关。\n\n数据（登录态、密钥、运行时、端口口令）独立存放在 \`~/.workbuddy-gateway\`（可用环境变量 \`WB_GATEWAY_DATA_DIR\` 指定），更换代码包不会丢失登录态。`,
     draft: false,
     prerelease: tag.includes('-'),
   }), { 'Content-Type': 'application/json' });

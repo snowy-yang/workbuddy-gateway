@@ -27,15 +27,34 @@ npm ci
 npm run build
 ```
 
-或者直接安装 GitHub Releases 的预编译包（包含编译好的 `dist/`，**无需安装 TypeScript**）：
+## 部署方式：固定目录运行的网关服务（不做全局 npm 包）
 
-```bash
-npm install -g workbuddy-gateway-<版本号>.tgz
-# 全局可用 workbuddy-gateway 命令（或 wb-signer 别名）
-workbuddy-gateway --help
+本项目定位为**解压到固定目录、作为本地/内网网关服务运行的程序**，不提供 `npm install -g` 全局包模式（也不写全局 `bin`）。这样代码包目录可以随时删除换新升级，而登录态、密钥和运行时放在独立的用户数据目录里不受影响。
+
+从 GitHub Releases 下载 `workbuddy-gateway-<版本号>.tgz`（内含编译好的 `dist/`，**无需安装 TypeScript**），例如部署到 `D:\wb-gw`：
+
+```powershell
+mkdir D:\wb-gw
+cd D:\wb-gw
+tar -xzf workbuddy-gateway-3.0.0.tgz   # 解压出 package/
+cd package
+npm install --omit=dev                 # 只装 7zip-bin 一个运行依赖
+node dist/cli.js gateway-start         # 启动本地网关
 ```
 
-解压预编译包本地使用也可以：解压后执行 `npm install --omit=dev`，然后 `node dist/cli.js <命令>`。
+后续所有命令都在该 `package` 目录下通过 `node dist/cli.js <命令>` 执行。
+
+### 数据目录与迁移
+
+所有运行数据（登录态、加密主密钥、保活配置、端口口令、官方解包运行时）统一存放在**代码包之外**的默认目录：
+
+- 默认：`C:\Users\<用户名>\.workbuddy-gateway\`（即 `~/.workbuddy-gateway`）；
+- 可用环境变量 `WB_GATEWAY_DATA_DIR` 覆盖（例如部署到工控机 `D:\wb-data`）；
+  - `state/sessions/<uid>.json`：AES-256-GCM 加密的登录会话；密钥在同目录 `.master-key`；
+  - `state/gateway-client.json`：持久化的网关端口与口令（保证客户端配置跨重启稳定）；
+  - `state/gateway.json`：当前运行中网关实例的实际地址、PID 与口令；
+  - `runtime/`、`downloads/`：官方运行时解包与临时下载缓存。
+- **3.0 自动迁移**：首次启动新版时，如果旧代码包目录下存在旧的 `state/`、`runtime/`、`downloads/`，会自动把里面目标尚不存在的文件安全搬到新数据目录（跨盘复制完成并校验后才删源，绝不覆盖新目录已有文件）。
 
 ## 快速开始
 
@@ -91,7 +110,9 @@ PowerShell 切全量示例：`$env:WB_SIGNER_FULL_EXTRACT="1"; node dist/cli.js 
 
 两种模式共用同一个宿主 HTTP 接口（`/sign`、`/token`、`/health`、`/upstream`），切换模式时启动新宿主会自动停掉旧宿主：
 
-- **`official`（默认）**：用官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + Electron BoringSSL）启动签名宿主。聊天 `/v1/chat/completions` 的上游请求也由该官方进程发出，宿主内原生调 `turing_sdk.node` 填 `x-device-token`，TLS 栈与 `x-stainless-runtime-version` 与官方完全一致。
+- **`official`（默认）**：用官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + Electron BoringSSL）启动签名宿主。在 official 模式下，**所有发往 `*.workbuddy.cn` 的鉴权业务请求**（模型对话、积分、签到、模型列表、在线心跳、设备上报、token 刷新）统一经宿主的 `/upstream` 用官方进程 https 栈发出，由宿主在进程内原生调 `turing_sdk.node` 注入 `x-device-token`；chat 的 `x-stainless-runtime-version` 强制对齐进程真实版本，实现同一账号全部业务流量 TLS 栈与设备票同源。
+  - 保活调度器默认每 22~26 小时低频检查一次官方最新版本，发现新版 zip 自动解包并重启签名宿主（可用环境变量 `WB_AUTO_UPDATE_RUNTIME=0` 关闭自动检查）。
+  - 心跳遇到 `401` 会将该账号标记为 `needsReauth`（可在 `/accounts` 与 `/accounts/:uid/keepalive` 查看）并做 6 小时长退避，不再每几分钟刷无效请求；`autoRefresh` 账号会先尝试刷新恢复，重新登录或 token 更新后心跳自动恢复。
 - **`standalone`（极简轻量）**：用普通 `node.exe` 直接通过 N-API 加载 `turing_sdk.node`（无需拉起 Electron 二进制进程，宿主常驻内存约 60~70MB）。
   - 原生模块查找顺序：环境变量 `WB_TURING_MODULE` 指定路径 → 已解包 `runtime/current.json` 中的 `turingModule` → 本机已安装官方桌面版目录（如 `C:\Program Files\WorkBuddy\versions\<版本>\...` 自动挑最新版）→ 都没有则自动下载官方 zip 解包。
   - 适合只想出签名、或不需要下载 264MB 解包目录（本机已装桌面版时）的轻量场景。standalone 下 `/upstream` 由普通 Node `https` 发出（TLS 栈为系统 Node，但 `x-stainless-runtime-version` 仍保留官方画像版本号）。
@@ -113,14 +134,15 @@ $env:WB_TURING_MODULE="C:\Program Files\WorkBuddy\versions\5.13.2\resources\app.
 ### 4. 启动统一网关服务（对外提供本地 HTTP API）
 
 ```bash
-node dist/cli.js gateway-start    # 后台常驻启动（随机 127.0.0.1 端口 + 随机口令）
+node dist/cli.js gateway-start    # 后台常驻启动（默认 127.0.0.1，端口与口令跨重启持久化）
+node dist/cli.js gateway-stop     # 停止网关（不会删除持久化端口口令）
+node dist/cli.js gateway-start --rotate-token   # 需要时显式轮换本地口令（旧口令立即失效）
 node dist/cli.js gateway-status   # 查看网关与签名服务状态
-node dist/cli.js gateway-stop     # 停止网关
-# 或前台运行（适合调试 / Docker）：
+# 或前台运行（适合调试 / 计划任务托管）：
 node dist/cli.js serve
 ```
 
-网关监听信息写在 `state/gateway.json`（含 `port` 与本地口令 `token`，文件权限收紧，**勿外发**）。所有接口要求 `Authorization: Bearer <token>`，拒绝网页 `Origin` 与非本机 Host。
+网关连接信息写在 `<数据目录>/state/gateway.json`（含 `port` 与本地口令 `token`）。**端口与口令默认跨重启保持不变**：默认优先监听 `17893`（可用 `WB_GATEWAY_PORT` 或 `state/gateway-client.json` 指定；被其他程序占用时自动回退随机端口并写回配置），口令也可通过 `WB_GATEWAY_TOKEN` 指定。所有接口要求 `Authorization: Bearer <token>`，拒绝网页 `Origin` 与非本机 Host，不要直接暴露到公网。
 
 ## 网关 HTTP 接口一览
 
@@ -148,7 +170,10 @@ node dist/cli.js serve
 import OpenAI from 'openai';
 import fs from 'node:fs';
 
-const info = JSON.parse(fs.readFileSync('state/gateway.json', 'utf8'));
+import os from 'node:os';
+import path from 'node:path';
+const dataDir = process.env.WB_GATEWAY_DATA_DIR || path.join(os.homedir(), '.workbuddy-gateway');
+const info = JSON.parse(fs.readFileSync(path.join(dataDir, 'state', 'gateway.json'), 'utf8'));
 const client = new OpenAI({ baseURL: `${info.endpoint}/v1`, apiKey: info.token });
 
 const resp = await client.chat.completions.create({
@@ -170,7 +195,8 @@ const {
 
 ## 安全与使用边界
 
-- 登录态使用本地随机 AES-256-GCM 密钥加密存储在 `state/sessions/<uid>.json`，密钥在 `state/.master-key`，两者均在 `state/` 下且被 `.gitignore` 忽略（不入库）。
+- 登录态使用本地随机 AES-256-GCM 密钥加密存储在 `<数据目录>/state/sessions/<uid>.json`，密钥在 `<数据目录>/state/.master-key`（默认在 `~/.workbuddy-gateway`，不在代码仓库内）。刷新 token 使用跨进程文件锁 + 进锁重读校验，避免多进程互踩一次性 refreshToken。
+- 代码升级只需替换 `package` 目录里的程序文件（或删旧目录重新解压新 tgz 并 `npm install --omit=dev`），数据目录完全不动。
 - 同一台物理硬件导出的设备画像对应同一套硬件标识，避免一张设备票同时供多个不相关账号高并发调用。
 - 业务请求请控制频率与并发；网关遇到 APISIX HTML 裸 401 时不会盲刷 refreshToken。
 

@@ -6,8 +6,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { ROOT } from './core';
-import { httpsFetch } from './transport';
+import { STATE_DIR, CURRENT_FILE } from './core';
+import { httpsFetch, upstreamFetch, shouldRouteViaOfficialHost } from './transport';
 import { getClientProfile, getCliUserAgent } from './profile';
 
 export interface StoredSession {
@@ -40,7 +40,6 @@ export interface PublicAccountInfo {
   savedAt: number;
 }
 
-const STATE_DIR = path.join(ROOT, 'state');
 const SESSION_DIR = path.join(STATE_DIR, 'sessions');
 const KEY_FILE = path.join(STATE_DIR, '.master-key');
 const ENDPOINT_PRODUCT = 'https://www.workbuddy.cn';
@@ -337,8 +336,8 @@ export async function loginInteractive(opts: { openBrowser?: boolean } = {}): Pr
 // ---------------- 桌面会话导入（只读加密复制，不触碰桌面原文件） ----------------
 
 export async function importDesktopSession(opts: { dev?: { deviceId: string; deviceName: string } } = {}): Promise<StoredSession> {
-  const currentFile = path.join(ROOT, 'runtime', 'current.json');
-  let wbExe = path.join(ROOT, 'runtime', 'fallback', 'WorkBuddy-app.exe');
+  const currentFile = CURRENT_FILE;
+  let wbExe = '';
   if (fs.existsSync(currentFile)) {
     const cur = JSON.parse(fs.readFileSync(currentFile, 'utf8'));
     if (cur.exe && fs.existsSync(cur.exe)) wbExe = cur.exe;
@@ -353,6 +352,16 @@ export async function importDesktopSession(opts: { dev?: { deviceId: string; dev
     let nick=info.account.nickname;try{let n1=dec(nick);try{const j=JSON.parse(n1);nick=j&&j.envelope?dec(j):n1;}catch{nick=n1;}}catch{}process.stdout.write(JSON.stringify({uid:info.account.uid,nickname:nick,enterpriseId:info.account.enterpriseId||null,domain:info.auth.domain||'www.workbuddy.cn',accessToken:dec(info.auth.accessToken),refreshToken:dec(info.auth.refreshToken),tokenType:info.auth.tokenType||'Bearer',expiresAt:info.auth.expiresAt,refreshExpiresAt:info.auth.refreshExpiresAt||0,lastRefreshTime:info.auth.lastRefreshTime||Date.now()}));
     process.exit(0);
   `;
+
+  if (!wbExe || !fs.existsSync(wbExe)) {
+    const { startService } = require('./core') as { startService: () => Promise<unknown> };
+    await startService();
+    if (fs.existsSync(currentFile)) {
+      const cur = JSON.parse(fs.readFileSync(currentFile, 'utf8'));
+      if (cur.exe && fs.existsSync(cur.exe)) wbExe = cur.exe;
+    }
+  }
+  if (!wbExe || !fs.existsSync(wbExe)) throw new Error('找不到官方 WorkBuddy-app.exe，请先运行 setup 或安装桌面版');
 
   const out = execFileSync(wbExe, ['-e', helper], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -388,6 +397,37 @@ const refreshInflight = new Map<string, Promise<StoredSession>>();
 const lastRefreshSuccess = new Map<string, number>();
 const REFRESH_COOLDOWN_MS = 30_000;
 
+async function withCrossProcessLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + 20_000;
+  let fd: number | null = null;
+
+  while (Date.now() < deadline) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      break;
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 60_000) {
+          fs.unlinkSync(lockPath); // 清理异常退出留下的超时锁
+          continue;
+        }
+      } catch {}
+      await sleep(150 + Math.floor(Math.random() * 150));
+    }
+  }
+  if (fd === null) throw new Error('获取 token 刷新文件锁超时');
+  try {
+    return await fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+}
+
 export async function refreshSession(uid: string, opts: { force?: boolean } = {}): Promise<StoredSession> {
   const session = loadSession(uid);
   if (!session) throw new Error(`账号会话不存在: ${uid}`);
@@ -401,37 +441,51 @@ export async function refreshSession(uid: string, opts: { force?: boolean } = {}
   const inflight = refreshInflight.get(uid);
   if (inflight) return inflight;
 
-  const p = (async () => {
-    // 刷新风控路径必须带有效 Turing 设备票，拿不到时宁可失败也不发裸 refresh
-    const { getToken } = require('./core') as { getToken: (force?: boolean) => Promise<{ signature: string }> };
-    const deviceToken = (await getToken()).signature;
-    if (typeof deviceToken !== 'string' || !deviceToken.startsWith('v3:') || deviceToken.length < 50) {
-      throw new Error('签名服务未返回有效 x-device-token，已取消本次刷新');
+  const p = (async () => withCrossProcessLock(path.join(SESSION_DIR, `${safeUid(uid)}.refresh.lock`), async () => {
+    // 进锁后重新读盘：若其他进程刚刷新过（accessToken 已变且有效期充足），直接复用，绝不重花一次性 RT
+    const fresh = loadSession(uid) || session;
+    if (fresh.accessToken !== session.accessToken && fresh.expiresAt - Date.now() > 60_000) {
+      lastRefreshSuccess.set(uid, Date.now());
+      return fresh;
     }
-    const prof = getClientProfile();
+    if (!opts.force && Date.now() - (fresh.lastRefreshTime || 0) < REFRESH_COOLDOWN_MS) {
+      return fresh;
+    }
 
+    const url = `${ENDPOINT_PRODUCT}/v2/plugin/auth/token/refresh`;
+    const viaHost = shouldRouteViaOfficialHost(url);
+    const prof = getClientProfile();
     const headers: Record<string, string> = {
       accept: 'application/json, text/plain, */*',
       'content-type': 'application/json',
-      'x-domain': session.domain,
-      'x-refresh-token': session.refreshToken,
+      'x-domain': fresh.domain,
+      'x-refresh-token': fresh.refreshToken,
       'x-auth-refresh-source': 'plugin',
       'x-request-id': crypto.randomBytes(16).toString('hex'),
-      'x-device-token': deviceToken,
       'x-client-version': prof.productVersion,
       'x-client-platform': 'windows',
       'x-client-product': 'WorkBuddy',
       'user-agent': getCliUserAgent(prof),
       'x-product': 'SaaS',
-      authorization: `Bearer ${session.accessToken}`,
-      'x-user-id': session.uid,
+      authorization: `Bearer ${fresh.accessToken}`,
+      'x-user-id': fresh.uid,
     };
 
-    const res = await httpsFetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/token/refresh`, {
+    if (!viaHost) {
+      // standalone / 直连模式必须自带有效 Turing 票；official 模式由宿主 /upstream 原生注入
+      const { getToken } = require('./core') as { getToken: (force?: boolean) => Promise<{ signature: string }> };
+      const deviceToken = (await getToken()).signature;
+      if (typeof deviceToken !== 'string' || !deviceToken.startsWith('v3:') || deviceToken.length < 50) {
+        throw new Error('签名服务未返回有效 x-device-token，已取消本次刷新');
+      }
+      headers['x-device-token'] = deviceToken;
+    }
+
+    const res = await upstreamFetch(url, {
       method: 'POST',
       headers,
       body: '{}',
-      timeoutMs: 20000,
+      timeoutMs: 20_000,
     });
     const text = await res.text();
     let j: any = null;
@@ -442,14 +496,15 @@ export async function refreshSession(uid: string, opts: { force?: boolean } = {}
       throw new Error(`刷新 token 被拒绝: HTTP ${res.status} code=${j?.code} msg=${String(j?.msg || text.slice(0, 160))}`);
     }
 
+    const latest = loadSession(uid) || fresh;
     const now = Date.now();
     const expiresIn = Number(d.expiresIn) || 2419200;
     const refreshExpiresIn = Number(d.refreshExpiresIn) || 2591999;
     const next: StoredSession = {
-      ...session,
+      ...latest,
       accessToken: String(d.accessToken),
-      refreshToken: d.refreshToken ? String(d.refreshToken) : session.refreshToken,
-      tokenType: String(d.tokenType || session.tokenType || 'Bearer'),
+      refreshToken: d.refreshToken ? String(d.refreshToken) : latest.refreshToken,
+      tokenType: String(d.tokenType || latest.tokenType || 'Bearer'),
       expiresAt: now + expiresIn * 1000,
       refreshExpiresAt: now + refreshExpiresIn * 1000,
       lastRefreshTime: now,
@@ -458,7 +513,7 @@ export async function refreshSession(uid: string, opts: { force?: boolean } = {}
     saveSession(next);
     lastRefreshSuccess.set(uid, now);
     return next;
-  })().finally(() => {
+  }))().finally(() => {
     refreshInflight.delete(uid);
   });
 
