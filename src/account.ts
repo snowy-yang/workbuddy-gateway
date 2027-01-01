@@ -133,10 +133,8 @@ export async function callAccountApi(uid: string, opts: ApiCallOptions): Promise
   throw new Error('unreachable');
 }
 
-/** 流式模型上游调用：返回 Response（body 流未消费，可直接透传给下游 SSE） */
+/** 流式模型上游调用：经官方 WorkBuddy-app.exe 宿主的 /upstream 用官方 https 栈发出，返回 Response */
 export async function chatUpstream(uid: string, upstreamBody: Record<string, unknown>, conv?: ChatConversationContext): Promise<Response> {
-  const deviceToken = await getDeviceTokenRequired();
-
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
     if (!session) throw new Error(`账号会话不存在: ${uid}`);
@@ -145,7 +143,6 @@ export async function chatUpstream(uid: string, upstreamBody: Record<string, unk
       accessToken: session.accessToken,
       userId: session.uid,
       enterpriseId: session.enterpriseId,
-      deviceToken,
       domain: session.domain || 'www.workbuddy.cn',
       gzip: true,
       hasBody: true,
@@ -155,11 +152,22 @@ export async function chatUpstream(uid: string, upstreamBody: Record<string, unk
     });
     const bodyBuf = zlib.gzipSync(Buffer.from(JSON.stringify(upstreamBody)));
 
-    const res = await httpsFetch(`https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`, {
+    // 宿主进程内直接出真设备票并用官方 https 发出；宿主返回的状态码/头/SSE 流原样回传
+    const { startService } = require('./core') as { startService: (force?: boolean) => Promise<{ endpoint: string; token: string }> };
+    const svc = await startService(false);
+    const res = await fetch(`${svc.endpoint}/upstream`, {
       method: 'POST',
-      headers: h,
-      body: bodyBuf,
-      timeoutMs: 600_000,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${svc.token}`,
+      },
+      body: JSON.stringify({
+        url: `https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`,
+        method: 'POST',
+        headers: h,
+        bodyBase64: bodyBuf.toString('base64'),
+      }),
+      signal: AbortSignal.timeout(600_000),
     });
 
     if (res.status === 401) {
@@ -186,6 +194,7 @@ export async function chatUpstream(uid: string, upstreamBody: Record<string, unk
   }
   throw new Error('unreachable');
 }
+
 
 // ---------------- 模型与额度 ----------------
 

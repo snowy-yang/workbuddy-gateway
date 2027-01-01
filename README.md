@@ -6,7 +6,8 @@
 - **登录态管理**：浏览器 SSO 独立登录、桌面登录态安全导入、AES-256-GCM 本地加密落盘、单飞 + 冷却刷新 token。
 - **签到与保活**：每日签到查询/领取（兼容 HTTP 400 业务拒绝码）、在线会话心跳（按服务端 `next_heartbeat_seconds` 自适应间隔）、定时自动签到（账号错峰分钟）。
 - **OpenAI 兼容接口**：`/v1/chat/completions`（SSE 流式透传 + 非流式聚合，支持 tools）、`/v1/models`，内部自动补齐全套官方请求头与真实设备签名。
-- **上游请求栈对齐**：统一走 `node:https`（与官方 `stack="https"` 一致，不带 undici 的 `sec-fetch-mode` 等默认头），自动解压 gzip/br/deflate 响应；拿不到有效 Turing 票时拒绝发裸请求。
+- **上游请求栈对齐**：普通业务 REST 走 `node:https`（不带 undici 的 `sec-fetch-mode` 等默认头），自动解压 gzip/br/deflate 响应，拿不到有效 Turing 票时拒绝发裸请求。
+- **模型请求由官方进程发出**：`chat` 对话流量经本地宿主 `/upstream` 路由，由官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + 官方 `https` 栈）直接发往 `www.workbuddy.cn`，SSE 流式管道回传；`x-device-token` 在宿主进程内原生调 `turing_sdk.node` 现取并注入（不是自动带，而是同进程原生调 SDK），`x-stainless-runtime-version` 强制对齐进程真实 `process.version`。宿主 `/upstream` 仅允许官方 `*.workbuddy.cn` HTTPS 目标，且需本地随机口令鉴权。
 - **请求头画像与版本跟随**：客户端版本、CLI 版本、Electron/Chrome/Node 版本自动读取已解包官方运行时（不用硬编码版本号）；`buildHeaders` 支持 `chat`（官方 44 头同序）、`rest`（CLI 头）、`billing`（`axios/1.16.1` 头）、`checkin`（Electron UA 头）四种画像。
 - **多轮会话连续性**：对 OpenAI 多轮请求按“非 system 消息前缀哈希链”识别同一对话（跳过每轮易变的系统提示词），保持 `x-conversation-id` 跨轮不变；同一轮工具循环复用 `x-conversation-request-id`，新用户提问更换，`x-conversation-message-id` 每次调用更新。也可显式传请求头 `X-Conversation-Id: <uuid>` 固定会话。
 
