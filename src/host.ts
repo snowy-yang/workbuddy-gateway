@@ -12,6 +12,7 @@ interface HostArgs {
   endpointFile: string;
   productVersion: string;
   cacheTtlMs: number;
+  turingModule?: string;
 }
 
 interface SignResult {
@@ -30,6 +31,7 @@ function parseArgs(argv: string[]): HostArgs {
     endpointFile: map['endpoint-file'],
     productVersion: map['product-version'] || '5.13.2',
     cacheTtlMs: Number(map['cache-ttl-ms'] || 4.5 * 60 * 1000),
+    turingModule: map['turing-module'],
   };
 }
 
@@ -39,8 +41,10 @@ if (!args.endpointFile) {
   process.exit(1);
 }
 
+// 官方 exe 在 ELECTRON_RUN_AS_NODE=1 下带有 process.versions.electron；普通 node.exe 没有
+const hostMode: 'official' | 'standalone' = process.versions.electron ? 'official' : 'standalone';
 const runtimeDir = path.dirname(process.execPath);
-const turingModulePath = path.join(
+const turingModulePath = args.turingModule || path.join(
   runtimeDir,
   'resources',
   'app.asar.unpacked',
@@ -167,7 +171,7 @@ async function handleUpstream(req: http.IncomingMessage, res: http.ServerRespons
   }
   // 原生在同进程内出票并注入，保证 token 来源进程与发请求进程一致
   cleanHeaders['x-device-token'] = deviceToken;
-  if (cleanHeaders['x-stainless-runtime-version']) {
+  if (hostMode === 'official' && cleanHeaders['x-stainless-runtime-version']) {
     cleanHeaders['x-stainless-runtime-version'] = process.version;
   }
 
@@ -236,6 +240,8 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         pid: process.pid,
+        mode: hostMode,
+        nodeVersion: process.version,
         channelId,
         productVersion: args.productVersion,
         hasCachedToken: Boolean(cached.token),
@@ -280,8 +286,11 @@ server.listen(0, '127.0.0.1', () => {
     port,
     token: authToken,
     endpoint: `http://127.0.0.1:${port}`,
+    mode: hostMode,
+    nodeVersion: process.version,
     channelId,
     productVersion: args.productVersion,
+    turingModule: turingModulePath,
     startedAt: Date.now(),
   };
   const tmp = args.endpointFile + '.tmp';

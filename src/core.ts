@@ -17,12 +17,19 @@ export interface RuntimeInfo {
   extractMode?: 'selective' | 'full';
 }
 
+export type SignerMode = 'official' | 'standalone';
+
 export interface EndpointInfo {
   pid: number;
   port: number;
   token: string;
   endpoint: string;
   productVersion: string;
+  mode?: SignerMode;
+}
+
+export function getSignerMode(): SignerMode {
+  return String(process.env.WB_SIGNER_MODE || '').trim().toLowerCase() === 'standalone' ? 'standalone' : 'official';
 }
 
 export const ROOT = path.resolve(__dirname, '..');
@@ -240,8 +247,9 @@ function pidAliveAndOurs(pid: number): boolean {
     const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
       encoding: 'utf8',
       windowsHide: true,
-    });
-    return out.toLowerCase().includes('workbuddy-app.exe');
+    }).toLowerCase();
+    // 具体进程身份由后续携带随机 Bearer 口令的 /health 校验确认
+    return out.includes('workbuddy-app.exe') || out.includes('node.exe');
   } catch {
     return false;
   }
@@ -277,31 +285,121 @@ async function getRunningInfo(timeoutMs = 2000): Promise<EndpointInfo | null> {
   }
 }
 
-export async function startService(forceNew = false): Promise<EndpointInfo> {
-  let cur: RuntimeInfo | null = fs.existsSync(CURRENT_FILE)
-    ? JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8'))
-    : null;
-  if (!cur || !fs.existsSync(cur.exe)) cur = await setupRuntime();
+function findStandaloneTuring(): { modulePath: string; productVersion: string } | null {
+  const verFromPath = (p: string): string | null => p.replace(/\\/g, '/').match(/versions\/([^/]+)\//)?.[1] || null;
+  const prodFromVer = (v: string | null): string => (v || '').split('.').slice(0, 3).join('.') || '5.13.2';
 
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  if (!forceNew) {
-    const running = await getRunningInfo();
-    if (running && running.productVersion === cur.productVersion) return running;
-    if (running) await stopService();
+  if (process.env.WB_TURING_MODULE && fs.existsSync(process.env.WB_TURING_MODULE)) {
+    const mp = path.resolve(process.env.WB_TURING_MODULE);
+    const v = verFromPath(mp);
+    return { modulePath: mp, productVersion: prodFromVer(v) };
   }
 
+  if (fs.existsSync(CURRENT_FILE)) {
+    try {
+      const cur: RuntimeInfo = JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8'));
+      if (cur.turingModule && fs.existsSync(cur.turingModule)) {
+        return { modulePath: cur.turingModule, productVersion: cur.productVersion };
+      }
+    } catch {}
+  }
+
+  const roots: Array<{ versionsDir: string }> = [];
+  for (const base of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)'], 'C:\\Program Files']) {
+    if (base) roots.push({ versionsDir: path.join(base, 'WorkBuddy', 'versions') });
+  }
+  if (process.env.LOCALAPPDATA) {
+    roots.push({ versionsDir: path.join(process.env.LOCALAPPDATA, 'Programs', 'WorkBuddy', 'versions') });
+    roots.push({ versionsDir: path.join(process.env.LOCALAPPDATA, 'WorkBuddy', 'versions') });
+  }
+
+  const relTuring = path.join('resources', 'app.asar.unpacked', 'native', 'turing-sdk', 'build', 'Release', 'turing_sdk.node');
+  const candidates: Array<{ v: string; modulePath: string }> = [];
+  for (const { versionsDir } of roots) {
+    if (!fs.existsSync(versionsDir)) continue;
+    try {
+      for (const entry of fs.readdirSync(versionsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const mp = path.join(versionsDir, entry.name, relTuring);
+        if (fs.existsSync(mp)) candidates.push({ v: entry.name, modulePath: mp });
+      }
+    } catch {}
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const pa = a.v.split('.').map((x) => parseInt(x, 10) || 0);
+    const pb = b.v.split('.').map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0);
+    }
+    return 0;
+  });
+  return { modulePath: candidates[0].modulePath, productVersion: prodFromVer(candidates[0].v) };
+}
+
+export async function startService(forceNew = false): Promise<EndpointInfo> {
+  const mode = getSignerMode();
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+
+  let exeToRun = process.execPath;
+  let modulePath = '';
+  let productVersion = '5.13.2';
+  let cwd = process.cwd();
+
+  if (mode === 'official') {
+    let cur: RuntimeInfo | null = fs.existsSync(CURRENT_FILE)
+      ? JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8'))
+      : null;
+    if (!cur || !fs.existsSync(cur.exe)) cur = await setupRuntime();
+    exeToRun = cur.exe;
+    modulePath = cur.turingModule;
+    productVersion = cur.productVersion;
+    cwd = cur.runtimeDir;
+  } else {
+    const found = findStandaloneTuring();
+    if (found) {
+      modulePath = found.modulePath;
+      productVersion = found.productVersion;
+      cwd = path.dirname(modulePath);
+    } else {
+      // 本机找不到现成原生模块时回退官方 zip 解包获取
+      const cur = await setupRuntime();
+      modulePath = cur.turingModule;
+      productVersion = cur.productVersion;
+      cwd = path.dirname(modulePath);
+    }
+  }
+
+  if (!forceNew) {
+    const running = await getRunningInfo();
+    if (running && running.mode === mode && (mode === 'standalone' || running.productVersion === productVersion)) {
+      return running;
+    }
+    if (running) await stopService();
+  } else {
+    const running = await getRunningInfo();
+    if (running) await stopService();
+  }
   fs.rmSync(ENDPOINT_FILE, { force: true });
   const logPath = path.join(STATE_DIR, 'host.log');
   const logFd = fs.openSync(logPath, 'a');
-  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.NODE_OPTIONS;
+  if (mode === 'official') env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
 
   const child = spawn(
-    cur.exe,
-    [HOST_JS, '--endpoint-file', ENDPOINT_FILE, '--product-version', cur.productVersion, '--cache-ttl-ms', String(Math.floor(4.5 * 60 * 1000))],
+    exeToRun,
+    [
+      HOST_JS,
+      '--endpoint-file', ENDPOINT_FILE,
+      '--product-version', productVersion,
+      '--cache-ttl-ms', String(Math.floor(4.5 * 60 * 1000)),
+      '--turing-module', modulePath,
+    ],
     {
       env,
-      cwd: cur.runtimeDir,
+      cwd,
       detached: true,
       windowsHide: true,
       stdio: ['ignore', logFd, logFd],
@@ -316,8 +414,8 @@ export async function startService(forceNew = false): Promise<EndpointInfo> {
       throw new Error(`宿主进程提前退出 code=${child.exitCode}，日志见 ${logPath}`);
     }
     const info = await getRunningInfo(1000);
-    if (info) {
-      console.error(`[start] 服务已启动 PID=${info.pid} 地址=http://127.0.0.1:${info.port} 版本=${info.productVersion}`);
+    if (info && info.mode === mode) {
+      console.error(`[start] 服务已启动（${mode}）PID=${info.pid} 地址=http://127.0.0.1:${info.port} 版本=${info.productVersion}`);
       return info;
     }
     await sleep(300);
@@ -356,18 +454,20 @@ export async function getToken(forceFresh = false): Promise<{ signature: string;
 }
 
 export async function status(): Promise<void> {
+  const desiredMode = getSignerMode();
   if (fs.existsSync(CURRENT_FILE)) {
     const cur: RuntimeInfo = JSON.parse(fs.readFileSync(CURRENT_FILE, 'utf8'));
     console.log(`运行环境版本: ${cur.version} (目录: ${cur.runtimeDir})`);
   } else {
-    console.log('运行环境未初始化（执行 token 或 start 会自动 setup）');
+    console.log('运行环境未初始化（official 模式执行 token 或 start 会自动 setup）');
   }
   const info = await getRunningInfo();
+  console.log(`期望签名模式: ${desiredMode}`);
   if (!info) {
     console.log('导出服务: 未运行');
   } else {
     const h = await callService(info, 'GET', '/health', 5000);
-    console.log(`导出服务: 运行中 PID=${info.pid} 地址=http://127.0.0.1:${info.port} 缓存票年龄=${h.cacheAgeMs}ms`);
+    console.log(`导出服务: 运行中 模式=${h.mode || info.mode || 'unknown'} PID=${info.pid} 地址=http://127.0.0.1:${info.port} Node=${h.nodeVersion || ''} 缓存票年龄=${h.cacheAgeMs}ms`);
   }
 }
 

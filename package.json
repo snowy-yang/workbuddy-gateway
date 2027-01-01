@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-gateway",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "WorkBuddy gateway: official x-device-token signing, login/session lifecycle, daily check-in/keepalive and OpenAI-compatible API",
   "type": "commonjs",
   "main": "dist/core.js",

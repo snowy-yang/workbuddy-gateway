@@ -87,6 +87,29 @@ node dist/cli.js status     # 查看状态
 
 PowerShell 切全量示例：`$env:WB_SIGNER_FULL_EXTRACT="1"; node dist/cli.js setup --force`
 
+#### 签名宿主模式：`WB_SIGNER_MODE`（`official` 默认 / `standalone` 极简）
+
+两种模式共用同一个宿主 HTTP 接口（`/sign`、`/token`、`/health`、`/upstream`），切换模式时启动新宿主会自动停掉旧宿主：
+
+- **`official`（默认）**：用官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + Electron BoringSSL）启动签名宿主。聊天 `/v1/chat/completions` 的上游请求也由该官方进程发出，宿主内原生调 `turing_sdk.node` 填 `x-device-token`，TLS 栈与 `x-stainless-runtime-version` 与官方完全一致。
+- **`standalone`（极简轻量）**：用普通 `node.exe` 直接通过 N-API 加载 `turing_sdk.node`（无需拉起 Electron 二进制进程，宿主常驻内存约 60~70MB）。
+  - 原生模块查找顺序：环境变量 `WB_TURING_MODULE` 指定路径 → 已解包 `runtime/current.json` 中的 `turingModule` → 本机已安装官方桌面版目录（如 `C:\Program Files\WorkBuddy\versions\<版本>\...` 自动挑最新版）→ 都没有则自动下载官方 zip 解包。
+  - 适合只想出签名、或不需要下载 264MB 解包目录（本机已装桌面版时）的轻量场景。standalone 下 `/upstream` 由普通 Node `https` 发出（TLS 栈为系统 Node，但 `x-stainless-runtime-version` 仍保留官方画像版本号）。
+  - **注意**：网关内部也会按 `WB_SIGNER_MODE` 对齐宿主模式，所以用 `gateway-start` / `serve` 启动网关时请带同一个环境变量（PowerShell 示例）：
+
+```powershell
+# 在已装桌面版的前提下，纯极简模式启动宿主与网关（不下载解包）
+$env:WB_SIGNER_MODE="standalone"
+node dist/cli.js start
+node dist/cli.js gateway-start
+node dist/cli.js status     # 查看当前宿主模式、PID、Node 版本
+
+# 指定桌面版原生模块路径（可选，路径含空格也可）
+$env:WB_TURING_MODULE="C:\Program Files\WorkBuddy\versions\5.13.2\resources\app.asar.unpacked\native\turing-sdk\build\Release\turing_sdk.node"
+```
+
+  - 切回默认官方模式：清掉环境变量（`Remove-Item Env:WB_SIGNER_MODE`）后执行 `node dist/cli.js start`（如网关开着也请不带该变量重启网关）。
+
 ### 4. 启动统一网关服务（对外提供本地 HTTP API）
 
 ```bash
