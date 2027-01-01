@@ -7,6 +7,8 @@ import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { ROOT } from './core';
+import { httpsFetch } from './transport';
+import { getClientProfile, getCliUserAgent } from './profile';
 
 export interface StoredSession {
   uid: string;
@@ -138,9 +140,22 @@ export function toPublicAccount(s: StoredSession): PublicAccountInfo {
 }
 
 function makeDeviceFields(): { deviceId: string; deviceName: string } {
+  let deviceId = '';
+  try {
+    const raw = fs.readFileSync(path.join(os.homedir(), '.workbuddy', 'device-id'), 'utf8').trim();
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) deviceId = raw;
+  } catch {}
   return {
-    deviceId: crypto.randomUUID(),
-    deviceName: encodeURIComponent(os.hostname()).slice(0, 64),
+    deviceId: deviceId || crypto.randomUUID(),
+    deviceName: encodeURIComponent(Array.from(os.hostname()).slice(0, 64).join('')),
+  };
+}
+
+function deviceReportHeaders(dev: { deviceId: string; deviceName: string }): Record<string, string> {
+  return {
+    'X-Device-Id': dev.deviceId,
+    'X-Channel-Device-Id': dev.deviceId,
+    'X-Device-Name': dev.deviceName,
   };
 }
 
@@ -165,48 +180,53 @@ function openUrlInBrowser(url: string): void {
   spawn('rundll32', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 }
 
-async function fetchAuthState(): Promise<{ state: string; authUrl: string }> {
-  const res = await fetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/state?platform=workbuddy`, {
+async function fetchAuthState(dev: { deviceId: string; deviceName: string }): Promise<{ state: string; authUrl: string }> {
+  const prof = getClientProfile();
+  const res = await httpsFetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/state?platform=workbuddy`, {
     method: 'POST',
+    timeoutMs: 20000,
     headers: {
       'content-type': 'application/json',
+      accept: 'application/json, text/plain, */*',
       'x-domain': 'www.workbuddy.cn',
-      'x-custom-channel-id': 'unknown',
       'x-no-authorization': 'true',
       'x-no-user-id': 'true',
       'x-no-enterprise-id': 'true',
       'x-no-tenant-id': 'true',
       'x-no-department-info': 'true',
-      'x-client-version': '5.13.2',
+      'x-client-version': prof.productVersion,
       'x-client-platform': 'windows',
       'x-client-product': 'WorkBuddy',
+      'user-agent': getCliUserAgent(prof),
+      ...deviceReportHeaders(dev),
     },
     body: '{}',
-    signal: AbortSignal.timeout(20000),
   });
-  const j: any = await res.json();
-  if (j?.code !== 0 || !j.data?.state || !j.data?.authUrl) {
+  const j: any = await res.json().catch(() => null);
+  if (!j || j?.code !== 0 || !j.data?.state || !j.data?.authUrl) {
     throw new Error(`创建登录 state 失败: HTTP ${res.status} ${JSON.stringify(j).slice(0, 200)}`);
   }
   return j.data;
 }
 
-async function runLoginFlow(task: LoginTask, openBrowser: boolean): Promise<StoredSession> {
+async function runLoginFlow(task: LoginTask, openBrowser: boolean, dev: { deviceId: string; deviceName: string }): Promise<StoredSession> {
   if (openBrowser) openUrlInBrowser(task.authUrl);
   const deadline = task.startedAt + 300_000;
   let auth: any = null;
 
   while (Date.now() < deadline) {
     await sleep(1000);
-    const res = await fetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/token?state=${encodeURIComponent(task.state)}`, {
+    const res = await httpsFetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/token?state=${encodeURIComponent(task.state)}`, {
+      timeoutMs: 15000,
       headers: {
+        accept: 'application/json, text/plain, */*',
         'x-domain': 'www.workbuddy.cn',
         'x-no-authorization': 'true',
         'x-no-user-id': 'true',
         'x-no-enterprise-id': 'true',
         'x-no-department-info': 'true',
+        'user-agent': getCliUserAgent(),
       },
-      signal: AbortSignal.timeout(15000),
     });
     const j: any = await res.json().catch(() => null);
     if (j?.code === 11217) continue;
@@ -224,15 +244,17 @@ async function runLoginFlow(task: LoginTask, openBrowser: boolean): Promise<Stor
   let accountData: any = null;
   for (let attempt = 0; attempt < 20; attempt++) {
     await sleep(1000);
-    const res = await fetch(`${ENDPOINT_PRODUCT}/v2/plugin/login/account?state=${encodeURIComponent(task.state)}`, {
+    const res = await httpsFetch(`${ENDPOINT_PRODUCT}/v2/plugin/login/account?state=${encodeURIComponent(task.state)}`, {
+      timeoutMs: 15000,
       headers: {
+        accept: 'application/json, text/plain, */*',
         authorization: `Bearer ${auth.accessToken}`,
         'x-domain': 'www.workbuddy.cn',
         'x-no-user-id': 'true',
         'x-no-enterprise-id': 'true',
         'x-no-department-info': 'true',
+        'user-agent': getCliUserAgent(),
       },
-      signal: AbortSignal.timeout(15000),
     });
     const j: any = await res.json().catch(() => null);
     if (j?.data && j.code === 0) { accountData = j.data; break; }
@@ -259,7 +281,8 @@ async function runLoginFlow(task: LoginTask, openBrowser: boolean): Promise<Stor
     lastRefreshTime: now,
     source: 'login',
     autoRefresh: true,
-    ...makeDeviceFields(),
+    deviceId: dev.deviceId,
+    deviceName: dev.deviceName,
     savedAt: now,
   };
   saveSession(session);
@@ -267,7 +290,8 @@ async function runLoginFlow(task: LoginTask, openBrowser: boolean): Promise<Stor
 }
 
 export async function createLoginTask(opts: { openBrowser?: boolean } = {}): Promise<LoginTask> {
-  const { state, authUrl } = await fetchAuthState();
+  const dev = makeDeviceFields();
+  const { state, authUrl } = await fetchAuthState(dev);
   const task: LoginTask = {
     loginId: crypto.randomBytes(12).toString('hex'),
     state,
@@ -277,7 +301,7 @@ export async function createLoginTask(opts: { openBrowser?: boolean } = {}): Pro
   };
   loginTasks.set(task.loginId, task);
 
-  runLoginFlow(task, opts.openBrowser ?? false)
+  runLoginFlow(task, opts.openBrowser ?? false, dev)
     .then((session) => {
       task.status = 'done';
       task.account = toPublicAccount(session);
@@ -312,9 +336,9 @@ export async function loginInteractive(opts: { openBrowser?: boolean } = {}): Pr
 
 // ---------------- 桌面会话导入（只读加密复制，不触碰桌面原文件） ----------------
 
-export async function importDesktopSession(): Promise<StoredSession> {
+export async function importDesktopSession(opts: { dev?: { deviceId: string; deviceName: string } } = {}): Promise<StoredSession> {
   const currentFile = path.join(ROOT, 'runtime', 'current.json');
-  let wbExe = 'C:/Program Files/WorkBuddy/versions/5.13.2/WorkBuddy-app.exe';
+  let wbExe = path.join(ROOT, 'runtime', 'fallback', 'WorkBuddy-app.exe');
   if (fs.existsSync(currentFile)) {
     const cur = JSON.parse(fs.readFileSync(currentFile, 'utf8'));
     if (cur.exe && fs.existsSync(cur.exe)) wbExe = cur.exe;
@@ -351,7 +375,7 @@ export async function importDesktopSession(): Promise<StoredSession> {
     lastRefreshTime: Number(raw.lastRefreshTime) || now,
     source: 'import',
     autoRefresh: false, // 防止与官方桌面端同时刷新同一个 refreshToken 导致互踩吊销
-    ...makeDeviceFields(),
+    ...(opts.dev || makeDeviceFields()),
     savedAt: now,
   };
   saveSession(session);
@@ -378,35 +402,36 @@ export async function refreshSession(uid: string, opts: { force?: boolean } = {}
   if (inflight) return inflight;
 
   const p = (async () => {
-    // 尝试附带真机设备签名（签到/刷新风控路径会看 X-Device-Token）
-    let deviceToken = '';
-    try {
-      const { getToken } = require('./core') as { getToken: (force?: boolean) => Promise<{ signature: string }> };
-      deviceToken = (await getToken()).signature;
-    } catch {
-      // 签名服务暂不可用时不阻断 refresh，由服务端决定
+    // 刷新风控路径必须带有效 Turing 设备票，拿不到时宁可失败也不发裸 refresh
+    const { getToken } = require('./core') as { getToken: (force?: boolean) => Promise<{ signature: string }> };
+    const deviceToken = (await getToken()).signature;
+    if (typeof deviceToken !== 'string' || !deviceToken.startsWith('v3:') || deviceToken.length < 50) {
+      throw new Error('签名服务未返回有效 x-device-token，已取消本次刷新');
     }
+    const prof = getClientProfile();
 
     const headers: Record<string, string> = {
+      accept: 'application/json, text/plain, */*',
       'content-type': 'application/json',
-      authorization: `Bearer ${session.accessToken}`,
+      'x-domain': session.domain,
       'x-refresh-token': session.refreshToken,
       'x-auth-refresh-source': 'plugin',
-      'x-domain': session.domain,
-      'x-user-id': session.uid,
-      'x-product': 'SaaS',
-      'x-client-version': '5.13.2',
+      'x-request-id': crypto.randomBytes(16).toString('hex'),
+      'x-device-token': deviceToken,
+      'x-client-version': prof.productVersion,
       'x-client-platform': 'windows',
       'x-client-product': 'WorkBuddy',
-      'user-agent': 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0',
+      'user-agent': getCliUserAgent(prof),
+      'x-product': 'SaaS',
+      authorization: `Bearer ${session.accessToken}`,
+      'x-user-id': session.uid,
     };
-    if (deviceToken) headers['x-device-token'] = deviceToken;
 
-    const res = await fetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/token/refresh`, {
+    const res = await httpsFetch(`${ENDPOINT_PRODUCT}/v2/plugin/auth/token/refresh`, {
       method: 'POST',
       headers,
       body: '{}',
-      signal: AbortSignal.timeout(20000),
+      timeoutMs: 20000,
     });
     const text = await res.text();
     let j: any = null;

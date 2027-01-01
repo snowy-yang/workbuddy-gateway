@@ -1,13 +1,16 @@
-// 构造与官方桌面抓包对齐的完整 HTTP 请求头（纯函数，无副作用）。
-// accessToken / deviceToken 由调用方传入真实值，其余追踪/会话/画像字段按官方关联规则生成。
+// 构造与官方抓包对齐的 HTTP 请求头（按官方画像分 chat / rest / billing / checkin）。
+// 顺序与官方 stack="https" 抓包的插入顺序一致；accessToken / deviceToken 由调用方传入真实值。
 
 import * as crypto from 'node:crypto';
+import { getClientProfile, getCliUserAgent, getElectronUserAgent } from './profile';
+
+export type HeaderKind = 'chat' | 'rest' | 'billing' | 'checkin';
 
 export interface HeaderOptions {
-  kind?: 'chat' | 'rest';
+  kind?: HeaderKind;
   accessToken: string;
   userId: string;
-  deviceToken: string;
+  deviceToken?: string;
   domain?: string;
   productVersion?: string;
   productName?: string;
@@ -21,6 +24,7 @@ export interface HeaderOptions {
   featureModule?: string;
   privateData?: boolean;
   gzip?: boolean;
+  hasBody?: boolean;
   accept?: string;
   userAgent?: string;
   enterpriseId?: string;
@@ -42,33 +46,74 @@ export function uuidV7Hex(): string {
 const hex = (n: number): string => crypto.randomBytes(n).toString('hex');
 
 export function buildHeaders(opts: HeaderOptions): Record<string, string> {
-  const kind = opts.kind || 'chat';
+  const kind: HeaderKind = opts.kind || 'chat';
+  const prof = getClientProfile();
   const domain = opts.domain || 'www.workbuddy.cn';
-  const version = opts.productVersion || '5.13.2';
-  const cliVer = opts.cliVersion || '2.185.0';
+  const version = opts.productVersion || prof.productVersion;
+  const cliVer = opts.cliVersion || prof.cliVersion;
   const nowMs = opts.nowMs || Date.now();
+  const productName = opts.productName || 'WorkBuddy';
+  const hasBody = opts.hasBody === true;
 
-  const base: Record<string, string> = {
-    accept: opts.accept || (kind === 'chat' ? 'application/json' : 'application/json, text/plain, */*'),
-    authorization: `Bearer ${opts.accessToken}`,
-    'x-user-id': opts.userId,
-    'x-domain': domain,
-    'x-device-token': opts.deviceToken,
-    'x-client-version': version,
-    'x-client-platform': 'windows',
-    'x-client-product': opts.productName || 'WorkBuddy',
-    'x-product': 'SaaS',
-    'user-agent': opts.userAgent || `WorkBuddy/${version} WorkBuddy/${version} CLI/${cliVer}`,
+  const withEnterprise = (h: Record<string, string>): Record<string, string> => {
+    if (opts.enterpriseId) {
+      h['x-enterprise-id'] = opts.enterpriseId;
+      h['x-tenant-id'] = opts.enterpriseId;
+    }
+    return h;
   };
-
-  if (opts.enterpriseId) {
-    base['x-enterprise-id'] = opts.enterpriseId;
-    base['x-tenant-id'] = opts.enterpriseId;
-  }
+  const deviceField = (): Record<string, string> => (opts.deviceToken ? { 'x-device-token': opts.deviceToken } : {});
 
   if (kind === 'rest') {
-    base['x-request-id'] = opts.messageId || hex(16);
-    return base;
+    return withEnterprise({
+      accept: opts.accept || 'application/json, text/plain, */*',
+      ...(hasBody ? { 'content-type': 'application/json' } : {}),
+      authorization: `Bearer ${opts.accessToken}`,
+      'x-user-id': opts.userId,
+      'x-domain': domain,
+      'x-request-id': opts.messageId || hex(16),
+      ...deviceField(),
+      'x-client-version': version,
+      'x-client-platform': 'windows',
+      'x-client-product': productName,
+      'x-product': 'SaaS',
+      'user-agent': opts.userAgent || getCliUserAgent({ ...prof, productVersion: version, cliVersion: cliVer }),
+    });
+  }
+
+  if (kind === 'billing') {
+    return withEnterprise({
+      accept: opts.accept || 'application/json',
+      ...(hasBody ? { 'content-type': 'application/json' } : {}),
+      authorization: `Bearer ${opts.accessToken}`,
+      'x-user-id': opts.userId,
+      'x-domain': domain,
+      'accept-language': 'zh',
+      'x-request-id': opts.messageId || hex(16),
+      ...deviceField(),
+      'x-client-version': version,
+      'x-client-platform': 'windows',
+      'x-client-product': productName,
+      'user-agent': opts.userAgent || 'axios/1.16.1',
+      'accept-encoding': 'gzip, compress, deflate, br',
+    });
+  }
+
+  if (kind === 'checkin') {
+    return withEnterprise({
+      accept: opts.accept || 'application/json',
+      ...(hasBody ? { 'content-type': 'application/json' } : {}),
+      authorization: `Bearer ${opts.accessToken}`,
+      'x-user-id': opts.userId,
+      'x-domain': domain,
+      'user-agent': opts.userAgent || getElectronUserAgent({ ...prof, productVersion: version }),
+      'x-request-id': opts.messageId || hex(16),
+      ...deviceField(),
+      'x-client-version': version,
+      'x-client-platform': 'windows',
+      'x-client-product': productName,
+      'accept-encoding': 'gzip, compress, deflate, br',
+    });
   }
 
   const conversationId = opts.conversationId || crypto.randomUUID();
@@ -93,41 +138,45 @@ export function buildHeaders(opts: HeaderOptions): Record<string, string> {
     `x-agent-intent=${intent}`,
   ].join(',');
 
-  const headers: Record<string, string> = {
-    ...base,
+  return withEnterprise({
+    accept: opts.accept || 'application/json',
     'content-type': 'application/json',
-    ...(opts.gzip !== false ? { 'content-encoding': 'gzip' } : {}),
-
     'x-stainless-arch': 'x64',
     'x-stainless-lang': 'js',
     'x-stainless-os': 'Windows',
     'x-stainless-package-version': '7.39.0',
     'x-stainless-retry-count': '0',
     'x-stainless-runtime': 'node',
-    'x-stainless-runtime-version': opts.stainlessRuntimeVersion || 'v22.21.1',
+    'x-stainless-runtime-version': opts.stainlessRuntimeVersion || prof.runtimeVersion || 'v22.21.1',
 
     'x-conversation-id': conversationId,
-    'x-conversation-request-id': convReqId,
-    'x-root-request-id': rootReqId,
-    'x-conversation-message-id': msgId,
-    'x-request-id': msgId,
-
     'x-agent-intent': intent,
     'x-agent-runtime': 'local-agent',
-    'x-agent-type': 'main',
-    'x-agent-core': 'agent-cli',
-    'x-agent-purpose': opts.agentPurpose || 'conversation',
-    'x-feature-module': opts.featureModule || 'local-task',
-
+    'x-client-version': version,
+    'x-client-platform': 'windows',
+    'x-client-product': productName,
     'x-private-data': opts.privateData === true ? 'true' : 'false',
-    'x-ide-name': opts.productName || 'WorkBuddy',
-    'x-ide-type': opts.productName || 'WorkBuddy',
+    'x-ide-name': productName,
+    'x-ide-type': productName,
     'x-ide-version': version,
-
+    'x-domain': domain,
+    authorization: `Bearer ${opts.accessToken}`,
+    'x-user-id': opts.userId,
     'x-auth-method': 'bearer',
     'x-userinfo': userInfo,
+    ...deviceField(),
 
+    'x-request-id': msgId,
+    'x-conversation-message-id': msgId,
+    'x-conversation-request-id': convReqId,
+    'x-root-request-id': rootReqId,
+    'x-agent-type': 'main',
+    'x-agent-core': 'agent-cli',
+    'x-feature-module': opts.featureModule || 'local-task',
     baggage,
+    'x-agent-purpose': opts.agentPurpose || 'conversation',
+    ...(opts.gzip !== false ? { 'content-encoding': 'gzip' } : {}),
+
     traceparent: `00-${traceId}-${spanId}-01`,
     b3: `${traceId}-${spanId}-1-${parentSpanId}`,
     'x-b3-traceid': traceId,
@@ -135,7 +184,7 @@ export function buildHeaders(opts: HeaderOptions): Record<string, string> {
     'x-b3-spanid': spanId,
     'x-b3-sampled': '1',
     'x-trace-id': traceId,
-  };
-
-  return headers;
+    'x-product': 'SaaS',
+    'user-agent': opts.userAgent || getCliUserAgent({ ...prof, productVersion: version, cliVersion: cliVer }),
+  });
 }

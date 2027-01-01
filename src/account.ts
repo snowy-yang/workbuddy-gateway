@@ -2,16 +2,19 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
-import { buildHeaders } from './headers';
+import { buildHeaders, HeaderKind } from './headers';
 import { getToken, ROOT } from './core';
+import { httpsFetch } from './transport';
+import { getElectronUserAgent } from './profile';
 import { loadSession, listSessions, refreshSession, StoredSession } from './session';
 
 export interface ApiCallOptions {
   method: 'GET' | 'POST';
   apiPath: string;
   body?: unknown;
-  kind?: 'chat' | 'rest';
+  kind?: HeaderKind;
   gzip?: boolean;
   extraHeaders?: Record<string, string>;
 }
@@ -24,20 +27,39 @@ export interface ApiCallResult {
   text?: string;
 }
 
+export interface ChatConversationContext {
+  conversationId?: string;
+  conversationRequestId?: string;
+  rootRequestId?: string;
+}
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const sleepBetweenAccounts = () => sleep(800 + Math.floor(Math.random() * 600));
 
-async function getDeviceTokenSafe(): Promise<string> {
-  try {
-    const { signature } = await getToken(false);
-    return signature || '';
-  } catch {
-    return '';
+export async function getDeviceTokenRequired(): Promise<string> {
+  const { signature } = await getToken(false);
+  if (typeof signature !== 'string' || !signature.startsWith('v3:') || signature.length < 50) {
+    throw new Error('签名服务未返回有效的 x-device-token（v3:...），拒绝发送裸设备指纹请求');
   }
+  return signature;
 }
 
-function buildAccountHeaders(session: StoredSession, deviceToken: string, kind: 'chat' | 'rest', gzip: boolean, extra?: Record<string, string>) {
-  return buildHeaders({
+function inferHeaderKind(apiPath: string): HeaderKind {
+  if (apiPath === '/v2/chat/completions') return 'chat';
+  if (apiPath.startsWith('/v2/billing/meter/checkin')) return 'checkin';
+  if (apiPath.startsWith('/billing/') || apiPath.startsWith('/v2/billing/')) return 'billing';
+  return 'rest';
+}
+
+function buildAccountHeaders(
+  session: StoredSession,
+  deviceToken: string,
+  kind: HeaderKind,
+  gzip: boolean,
+  hasBody: boolean,
+  extraHeaders?: Record<string, string>,
+) {
+  const h = buildHeaders({
     kind,
     accessToken: session.accessToken,
     userId: session.uid,
@@ -45,30 +67,35 @@ function buildAccountHeaders(session: StoredSession, deviceToken: string, kind: 
     deviceToken,
     domain: session.domain || 'www.workbuddy.cn',
     gzip,
-    ...(extra || {}),
+    hasBody,
   });
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v != null) h[k.toLowerCase()] = String(v);
+    }
+  }
+  return h;
 }
 
 export async function callAccountApi(uid: string, opts: ApiCallOptions): Promise<ApiCallResult> {
   const payload = opts.body !== undefined ? opts.body : (opts.method === 'POST' ? {} : undefined);
-  const useGzip = opts.gzip ?? false;
-  const kind = opts.kind || (opts.apiPath === '/v2/chat/completions' ? 'chat' : 'rest');
-  const deviceToken = await getDeviceTokenSafe();
+  const kind = opts.kind || inferHeaderKind(opts.apiPath);
+  const useGzip = opts.gzip ?? kind === 'chat';
+  const deviceToken = await getDeviceTokenRequired();
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
     if (!session) throw new Error(`账号会话不存在: ${uid}`);
 
-    const h = buildAccountHeaders(session, deviceToken, kind, useGzip, opts.extraHeaders);
+    const h = buildAccountHeaders(session, deviceToken, kind, useGzip, payload !== undefined, opts.extraHeaders);
     const bodyBuf = payload !== undefined ? (useGzip ? zlib.gzipSync(Buffer.from(JSON.stringify(payload))) : Buffer.from(JSON.stringify(payload))) : undefined;
-    if (bodyBuf) h['content-length'] = String(bodyBuf.length);
 
     const isChat = opts.apiPath === '/v2/chat/completions';
-    const res = await fetch(`https://${session.domain || 'www.workbuddy.cn'}${opts.apiPath}`, {
+    const res = await httpsFetch(`https://${session.domain || 'www.workbuddy.cn'}${opts.apiPath}`, {
       method: opts.method,
       headers: h,
-      body: bodyBuf as any,
-      signal: AbortSignal.timeout(isChat ? 300_000 : 30_000),
+      body: bodyBuf,
+      timeoutMs: isChat ? 300_000 : 30_000,
     });
 
     if (res.status === 401) {
@@ -106,22 +133,33 @@ export async function callAccountApi(uid: string, opts: ApiCallOptions): Promise
   throw new Error('unreachable');
 }
 
-/** 流式模型上游调用：返回原始 fetch Response（body 流未消费，可直接透传给下游 SSE） */
-export async function chatUpstream(uid: string, upstreamBody: Record<string, unknown>): Promise<Response> {
-  const deviceToken = await getDeviceTokenSafe();
+/** 流式模型上游调用：返回 Response（body 流未消费，可直接透传给下游 SSE） */
+export async function chatUpstream(uid: string, upstreamBody: Record<string, unknown>, conv?: ChatConversationContext): Promise<Response> {
+  const deviceToken = await getDeviceTokenRequired();
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
     if (!session) throw new Error(`账号会话不存在: ${uid}`);
-    const h = buildAccountHeaders(session, deviceToken, 'chat', true, undefined);
+    const h = buildHeaders({
+      kind: 'chat',
+      accessToken: session.accessToken,
+      userId: session.uid,
+      enterpriseId: session.enterpriseId,
+      deviceToken,
+      domain: session.domain || 'www.workbuddy.cn',
+      gzip: true,
+      hasBody: true,
+      conversationId: conv?.conversationId,
+      conversationRequestId: conv?.conversationRequestId,
+      rootRequestId: conv?.rootRequestId,
+    });
     const bodyBuf = zlib.gzipSync(Buffer.from(JSON.stringify(upstreamBody)));
-    h['content-length'] = String(bodyBuf.length);
 
-    const res = await fetch(`https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`, {
+    const res = await httpsFetch(`https://${session.domain || 'www.workbuddy.cn'}/v2/chat/completions`, {
       method: 'POST',
       headers: h,
       body: bodyBuf,
-      signal: AbortSignal.timeout(600_000),
+      timeoutMs: 600_000,
     });
 
     if (res.status === 401) {
@@ -196,10 +234,12 @@ export interface CheckinStatusResult {
   rawData?: any;
 }
 
-export const CHECKIN_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36';
+export function getCheckinUserAgent(): string {
+  return getElectronUserAgent();
+}
 
 export async function getCheckinStatus(uid: string): Promise<CheckinStatusResult> {
-  const r = await callAccountApi(uid, { method: 'POST', apiPath: '/v2/billing/meter/checkin-activity-status', body: {}, extraHeaders: { 'user-agent': CHECKIN_USER_AGENT } });
+  const r = await callAccountApi(uid, { method: 'POST', apiPath: '/v2/billing/meter/checkin-activity-status', kind: 'checkin', body: {} });
   if (r.status !== 200 || !r.json || r.json.code !== 0) {
     throw new Error(`查询签到状态失败: HTTP ${r.status} kind=${r.kind} msg=${r.json?.msg || ''}`);
   }
@@ -233,8 +273,8 @@ export async function dailyCheckin(uid: string): Promise<CheckinClaimResult> {
   const r = await callAccountApi(uid, {
     method: 'POST',
     apiPath: '/v2/billing/meter/daily-checkin',
+    kind: 'checkin',
     body: {},
-    extraHeaders: { 'user-agent': CHECKIN_USER_AGENT },
   });
 
   // 官方后端在已签到等业务拒绝时返回 HTTP 400 + JSON {code,msg}，只要有 JSON code 就按业务码处理
@@ -271,47 +311,78 @@ export async function dailyCheckin(uid: string): Promise<CheckinClaimResult> {
 
 // ---------------- 在线心跳与设备上报 ----------------
 
-export async function reportDevicePresence(s: StoredSession): Promise<void> {
+const REPORT_MARKERS_FILE = path.join(ROOT, 'state', 'device-report.json');
+
+function loadReportMarkers(): Record<string, number> {
+  try { return JSON.parse(fs.readFileSync(REPORT_MARKERS_FILE, 'utf8')); } catch { return {}; }
+}
+
+function markDeviceReported(fp: string): void {
   try {
-    await fetch(`https://${s.domain || 'www.workbuddy.cn'}/v2/plugin/auth/sessions/report`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${s.accessToken}`,
-        'x-domain': s.domain || 'www.workbuddy.cn',
-        'x-device-id': s.deviceId,
-        'x-channel-device-id': s.deviceId,
-        'x-device-name': s.deviceName,
-        'x-product': 'SaaS',
-        'x-client-version': '5.13.2',
-        'x-client-platform': 'windows',
-        'x-client-product': 'WorkBuddy',
-      },
-      body: '{}',
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch {
-    // 在线状态上报失败不阻断业务
+    const all = loadReportMarkers();
+    all[fp] = Date.now();
+    fs.mkdirSync(path.dirname(REPORT_MARKERS_FILE), { recursive: true });
+    fs.writeFileSync(REPORT_MARKERS_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
+  } catch {}
+}
+
+function presenceFingerprint(s: StoredSession): string {
+  return crypto.createHash('sha256')
+    .update([s.deviceId || '', s.deviceName || '', s.uid, s.enterpriseId || ''].join(''), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function encodeDeviceName(raw: string): string {
+  let plain = raw || '';
+  try { if (plain.includes('%')) plain = decodeURIComponent(plain); } catch {}
+  return encodeURIComponent(Array.from(plain.trim()).slice(0, 64).join(''));
+}
+
+async function pluginPost(s: StoredSession, apiPath: string, timeoutMs = 15000, isReport = false): Promise<Response> {
+  const deviceToken = await getDeviceTokenRequired();
+  const headers = buildHeaders({
+    kind: 'rest',
+    accessToken: s.accessToken,
+    userId: s.uid,
+    deviceToken,
+    domain: s.domain || 'www.workbuddy.cn',
+    enterpriseId: s.enterpriseId,
+    hasBody: true,
+  });
+  if (isReport) {
+    headers['X-Device-Id'] = s.deviceId;
+    headers['X-Channel-Device-Id'] = s.deviceId;
+    headers['X-Device-Name'] = encodeDeviceName(s.deviceName || '');
   }
+  return httpsFetch(`https://${s.domain || 'www.workbuddy.cn'}${apiPath}`, {
+    method: 'POST',
+    headers,
+    body: '{}',
+    timeoutMs,
+  });
+}
+
+export async function reportDevicePresence(s: StoredSession): Promise<boolean> {
+  const fp = presenceFingerprint(s);
+  if (loadReportMarkers()[fp]) return true;
+  try {
+    const res = await pluginPost(s, '/v2/plugin/auth/sessions/report', 15000, true);
+    const j: any = await res.json().catch(() => null);
+    if (res.ok && (j?.code === undefined || j?.code === 0)) {
+      markDeviceReported(fp);
+      return true;
+    }
+  } catch {
+    // 在线状态上报失败不阻断业务，下轮心跳再试
+  }
+  return false;
 }
 
 export async function presenceHeartbeat(s: StoredSession): Promise<{ status: number; nextSeconds: number | null }> {
   let res: Response;
   try {
-    res = await fetch(`https://${s.domain || 'www.workbuddy.cn'}/v2/plugin/auth/sessions/heartbeat`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${s.accessToken}`,
-        'x-domain': s.domain || 'www.workbuddy.cn',
-        'x-product': 'SaaS',
-        'x-client-version': '5.13.2',
-        'x-client-platform': 'windows',
-        'x-client-product': 'WorkBuddy',
-      },
-      body: '{}',
-      signal: AbortSignal.timeout(15000),
-    });
+    res = await pluginPost(s, '/v2/plugin/auth/sessions/heartbeat');
   } catch {
     return { status: 0, nextSeconds: null };
   }
@@ -340,6 +411,7 @@ export interface KeepAliveConfig {
 interface RuntimeState {
   nextHeartbeatAt: number;
   presenceReported: boolean;
+  failures?: number;
   lastHeartbeatAt?: number;
   lastHeartbeatStatus?: number;
   lastHeartbeatNextSec?: number | null;
@@ -448,24 +520,27 @@ class KeepAliveScheduler {
           }
         }
 
-        // 2) 在线心跳（按服务端 next_heartbeat_seconds 排下次）
+        // 2) 在线心跳（按服务端 next_heartbeat_seconds 排下次；失败按官方 30s*2^n 指数退避至 5 分钟封顶）
         if (cfg.heartbeat && now >= rt.nextHeartbeatAt) {
           const cur = loadSession(s.uid);
           if (cur) {
             if (!rt.presenceReported) {
-              await reportDevicePresence(cur);
-              rt.presenceReported = true;
+              rt.presenceReported = await reportDevicePresence(cur);
             }
             const hb = await presenceHeartbeat(cur);
             rt.lastHeartbeatAt = Date.now();
             rt.lastHeartbeatStatus = hb.status;
             rt.lastHeartbeatNextSec = hb.nextSeconds;
             if (hb.status === 404 || hb.status === 501) {
+              rt.failures = 0;
               rt.nextHeartbeatAt = now + 30 * 60_000;
             } else if (hb.status === 200 || hb.status === 204) {
+              rt.failures = 0;
               rt.nextHeartbeatAt = now + (hb.nextSeconds || 30) * 1000;
             } else {
-              rt.nextHeartbeatAt = now + 5 * 60_000;
+              rt.failures = (rt.failures || 0) + 1;
+              const backoff = Math.min(300_000, 30_000 * 2 ** Math.min(rt.failures - 1, 4));
+              rt.nextHeartbeatAt = now + backoff + Math.floor(Math.random() * 2000);
             }
             await sleepBetweenAccounts();
           }

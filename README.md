@@ -6,7 +6,9 @@
 - **登录态管理**：浏览器 SSO 独立登录、桌面登录态安全导入、AES-256-GCM 本地加密落盘、单飞 + 冷却刷新 token。
 - **签到与保活**：每日签到查询/领取（兼容 HTTP 400 业务拒绝码）、在线会话心跳（按服务端 `next_heartbeat_seconds` 自适应间隔）、定时自动签到（账号错峰分钟）。
 - **OpenAI 兼容接口**：`/v1/chat/completions`（SSE 流式透传 + 非流式聚合，支持 tools）、`/v1/models`，内部自动补齐全套官方请求头与真实设备签名。
-- **完整请求头生成器**：`buildHeaders` 生成与官方抓包一致的 44 个对话头或 11 个通用 REST 头。
+- **上游请求栈对齐**：统一走 `node:https`（与官方 `stack="https"` 一致，不带 undici 的 `sec-fetch-mode` 等默认头），自动解压 gzip/br/deflate 响应；拿不到有效 Turing 票时拒绝发裸请求。
+- **请求头画像与版本跟随**：客户端版本、CLI 版本、Electron/Chrome/Node 版本自动读取已解包官方运行时（不用硬编码版本号）；`buildHeaders` 支持 `chat`（官方 44 头同序）、`rest`（CLI 头）、`billing`（`axios/1.16.1` 头）、`checkin`（Electron UA 头）四种画像。
+- **多轮会话连续性**：对 OpenAI 多轮请求按“非 system 消息前缀哈希链”识别同一对话（跳过每轮易变的系统提示词），保持 `x-conversation-id` 跨轮不变；同一轮工具循环复用 `x-conversation-request-id`，新用户提问更换，`x-conversation-message-id` 每次调用更新。也可显式传请求头 `X-Conversation-Id: <uuid>` 固定会话。
 
 ## 环境要求
 
@@ -27,7 +29,7 @@ npm run build
 或者直接安装 GitHub Releases 的预编译包（包含编译好的 `dist/`，**无需安装 TypeScript**）：
 
 ```bash
-npm install -g workbuddy-gateway-2.0.0.tgz
+npm install -g workbuddy-gateway-<版本号>.tgz
 # 全局可用 workbuddy-gateway 命令（或 wb-signer 别名）
 workbuddy-gateway --help
 ```
@@ -114,7 +116,7 @@ node dist/cli.js serve
 | `GET /v1/models` | OpenAI 格式模型列表（`?account=<uid>` 可选指定账号） |
 | `POST /v1/chat/completions` | OpenAI 兼容对话（支持 `stream: true` 与 `stream: false`，支持 `tools`） |
 
-指定账号方式：`?account=<uid>`、请求头 `x-account-id: <uid>` 或请求体 `"account": "<uid>"`；只有一个账号时自动选用。
+指定账号方式：`?account=<uid>`、请求头 `x-account-id: <uid>` 或请求体 `"account": "<uid>"`；只有一个账号时自动选用。指定对话会话可传请求头 `X-Conversation-Id: <uuid>`（不传则按消息历史前缀自动归并）。
 
 ### 用 OpenAI SDK / 兼容客户端接入示例
 

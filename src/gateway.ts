@@ -26,6 +26,7 @@ import {
   keepAlive,
   chatUpstream,
 } from './account';
+import { resolveConversation } from './conversation';
 
 export const GATEWAY_ENDPOINT_FILE = path.join(ROOT, 'state', 'gateway.json');
 
@@ -310,11 +311,25 @@ export async function startGateway(options: { port?: number } = {}): Promise<Gat
         }
 
         const wantStream = body.stream === true;
+        const explicitConvHeader = typeof req.headers['x-conversation-id'] === 'string' ? String(req.headers['x-conversation-id']) : undefined;
+        const explicitConvBody = typeof body.conversation_id === 'string' ? body.conversation_id : (typeof body.conversationId === 'string' ? body.conversationId : undefined);
+        const conv = resolveConversation({
+          uid,
+          messages: body.messages,
+          explicitConversationId: explicitConvHeader || explicitConvBody,
+        });
+
         const upstreamPayload: Record<string, any> = { ...body, model: body.model || 'auto', stream: true, stream_options: { include_usage: true } };
         delete upstreamPayload.account;
         delete upstreamPayload.account_id;
+        delete upstreamPayload.conversation_id;
+        delete upstreamPayload.conversationId;
 
-        const upstream = await chatUpstream(uid, upstreamPayload);
+        const upstream = await chatUpstream(uid, upstreamPayload, {
+          conversationId: conv.conversationId,
+          conversationRequestId: conv.conversationRequestId,
+          rootRequestId: conv.rootRequestId,
+        });
         if (upstream.status !== 200 || !upstream.body) {
           const text = await upstream.text();
           res.writeHead(upstream.status || 502, { 'content-type': upstream.headers.get('content-type') || 'application/json' });

@@ -148,6 +148,7 @@ export async function extractZipWith7z(zipPath: string, destDir: string, full = 
         || (!rel.includes('/') && rel.endsWith('.dll'))
         || rel.startsWith('resources/app.asar.unpacked/native/turing-sdk/')
         || rel === 'resources/app.asar.unpacked/cli/product.json'
+        || rel === 'resources/app.asar.unpacked/cli/package.json'
       );
     });
     console.error(`[setup] 使用 7z 选择性解压 ${selected.length} 个必需文件 ...`);
@@ -373,6 +374,11 @@ export async function status(): Promise<void> {
 
 export { buildHeaders, uuidV7Hex } from './headers';
 export type { HeaderOptions } from './headers';
+export { getClientProfile, getCliUserAgent, getElectronUserAgent } from './profile';
+export type { ClientProfile } from './profile';
+export { httpsFetch } from './transport';
+export { resolveConversation } from './conversation';
+export type { ResolvedConversation } from './conversation';
 export {
   loadSession,
   listSessions,
