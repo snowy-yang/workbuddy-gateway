@@ -1,7 +1,7 @@
 // 上游传输层：
-// - httpsFetch：基于 node:https 直连（standalone 模式或回退路径），避免 undici 的默认额外头，支持响应解压。
-// - upstreamFetch：official 模式下把 *.workbuddy.cn 请求交给官方 WorkBuddy-app.exe 宿主的 /upstream，
-//   由官方进程 BoringSSL https 栈发出并由宿主在本地注入原生 x-device-token；standalone 模式走 httpsFetch。
+// - httpsFetch：基于 node:https 直连（登录等免鉴权端点或非主域回退路径），避免 undici 的默认额外头，支持响应解压。
+// - upstreamFetch：把 *.workbuddy.cn 鉴权业务请求交给官方 WorkBuddy-app.exe 宿主的 /upstream，
+//   由官方进程 BoringSSL https 栈发出并由宿主在本地注入原生 x-device-token。
 
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -84,12 +84,7 @@ export function httpsFetch(url: string, opts: HttpsRequestOptions = {}): Promise
   });
 }
 
-export function isStandaloneSigner(): boolean {
-  return String(process.env.WB_SIGNER_MODE || '').trim().toLowerCase() === 'standalone';
-}
-
 export function shouldRouteViaOfficialHost(url: string): boolean {
-  if (isStandaloneSigner()) return false;
   try {
     const u = new URL(url);
     return u.protocol === 'https:' && !u.port && (u.hostname === 'www.workbuddy.cn' || u.hostname.endsWith('.workbuddy.cn'));

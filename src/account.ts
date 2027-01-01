@@ -6,7 +6,7 @@ import * as crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
 import { buildHeaders, HeaderKind } from './headers';
 import { getToken, STATE_DIR } from './core';
-import { upstreamFetch, shouldRouteViaOfficialHost, isStandaloneSigner } from './transport';
+import { upstreamFetch, shouldRouteViaOfficialHost } from './transport';
 import { getElectronUserAgent } from './profile';
 import { loadSession, listSessions, refreshSession, StoredSession } from './session';
 
@@ -144,7 +144,7 @@ export async function callAccountApi(uid: string, opts: ApiCallOptions): Promise
   throw new Error('unreachable');
 }
 
-/** 流式模型上游调用：official 走官方进程 BoringSSL 栈 + 原生票，standalone 走 https 直连；返回 SSE Response */
+/** 流式模型上游调用：走官方进程 BoringSSL 栈 + 宿主原生票（非主域时回退 https 直连），返回 SSE Response */
 export async function chatUpstream(uid: string, upstreamBody: Record<string, unknown>, conv?: ChatConversationContext): Promise<Response> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = loadSession(uid);
@@ -629,10 +629,9 @@ class KeepAliveScheduler {
         }
       }
 
-      // 4) 每日低频检查官方运行时版本（仅 official 模式）：发现新版自动解包并重启签名宿主
+      // 4) 每日低频检查官方运行时版本：发现新版自动解包并重启签名宿主
       if (
-        !isStandaloneSigner()
-        && process.env.WB_AUTO_UPDATE_RUNTIME !== '0'
+        process.env.WB_AUTO_UPDATE_RUNTIME !== '0'
         && now >= this.nextRuntimeUpdateCheckAt
         && !this.runtimeUpdateRunning
       ) {

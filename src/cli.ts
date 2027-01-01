@@ -238,7 +238,7 @@ async function main(): Promise<void> {
 
 【签名导出】
   setup [--force]          下载最新官方 zip 并 7z 解包（默认选择性；WB_SIGNER_FULL_EXTRACT=1 全量；解包后自动删 zip）
-  start | stop | status    启停签名服务 / 查看签名模式与运行状态（WB_SIGNER_MODE=official|standalone）
+  start | stop | status    启停官方签名宿主 / 查看运行状态
   token [--fresh|--json]   输出一个 x-device-token 签名
 
 【账号登录与保活】

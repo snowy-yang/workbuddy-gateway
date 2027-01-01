@@ -472,7 +472,7 @@ export async function refreshSession(uid: string, opts: { force?: boolean } = {}
     };
 
     if (!viaHost) {
-      // standalone / 直连模式必须自带有效 Turing 票；official 模式由宿主 /upstream 原生注入
+      // 非主域回退直连时必须自带有效 Turing 票；官方主域由宿主 /upstream 原生注入
       const { getToken } = require('./core') as { getToken: (force?: boolean) => Promise<{ signature: string }> };
       const deviceToken = (await getToken()).signature;
       if (typeof deviceToken !== 'string' || !deviceToken.startsWith('v3:') || deviceToken.length < 50) {

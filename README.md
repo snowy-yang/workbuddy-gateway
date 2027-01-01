@@ -36,7 +36,7 @@ npm run build
 ```powershell
 mkdir D:\wb-gw
 cd D:\wb-gw
-tar -xzf workbuddy-gateway-3.0.0.tgz   # 解压出 package/
+tar -xzf workbuddy-gateway-<版本号>.tgz   # 解压出 package/
 cd package
 npm install --omit=dev                 # 只装 7zip-bin 一个运行依赖
 node dist/cli.js gateway-start         # 启动本地网关
@@ -106,30 +106,13 @@ node dist/cli.js status     # 查看状态
 
 PowerShell 切全量示例：`$env:WB_SIGNER_FULL_EXTRACT="1"; node dist/cli.js setup --force`
 
-#### 签名宿主模式：`WB_SIGNER_MODE`（`official` 默认 / `standalone` 极简）
+#### 签名与上游转发架构（统一官方进程模式）
 
-两种模式共用同一个宿主 HTTP 接口（`/sign`、`/token`、`/health`、`/upstream`），切换模式时启动新宿主会自动停掉旧宿主：
+4.0 起已移除普通 `node.exe` 直加载原生模块的 `standalone` 模式（普通 `node.exe` 的进程路径/哈希/签名者和命令行会被天御写入画像，与 WorkBuddy 客户端画像不一致），只保留官方进程模式：
 
-- **`official`（默认）**：用官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + Electron BoringSSL）启动签名宿主。在 official 模式下，**所有发往 `*.workbuddy.cn` 的鉴权业务请求**（模型对话、积分、签到、模型列表、在线心跳、设备上报、token 刷新）统一经宿主的 `/upstream` 用官方进程 https 栈发出，由宿主在进程内原生调 `turing_sdk.node` 注入 `x-device-token`；chat 的 `x-stainless-runtime-version` 强制对齐进程真实版本，实现同一账号全部业务流量 TLS 栈与设备票同源。
-  - 保活调度器默认每 22~26 小时低频检查一次官方最新版本，发现新版 zip 自动解包并重启签名宿主（可用环境变量 `WB_AUTO_UPDATE_RUNTIME=0` 关闭自动检查）。
-  - 心跳遇到 `401` 会将该账号标记为 `needsReauth`（可在 `/accounts` 与 `/accounts/:uid/keepalive` 查看）并做 6 小时长退避，不再每几分钟刷无效请求；`autoRefresh` 账号会先尝试刷新恢复，重新登录或 token 更新后心跳自动恢复。
-- **`standalone`（极简轻量）**：用普通 `node.exe` 直接通过 N-API 加载 `turing_sdk.node`（无需拉起 Electron 二进制进程，宿主常驻内存约 60~70MB）。
-  - 原生模块查找顺序：环境变量 `WB_TURING_MODULE` 指定路径 → 已解包 `runtime/current.json` 中的 `turingModule` → 本机已安装官方桌面版目录（如 `C:\Program Files\WorkBuddy\versions\<版本>\...` 自动挑最新版）→ 都没有则自动下载官方 zip 解包。
-  - 适合只想出签名、或不需要下载 264MB 解包目录（本机已装桌面版时）的轻量场景。standalone 下 `/upstream` 由普通 Node `https` 发出（TLS 栈为系统 Node，但 `x-stainless-runtime-version` 仍保留官方画像版本号）。
-  - **注意**：网关内部也会按 `WB_SIGNER_MODE` 对齐宿主模式，所以用 `gateway-start` / `serve` 启动网关时请带同一个环境变量（PowerShell 示例）：
-
-```powershell
-# 在已装桌面版的前提下，纯极简模式启动宿主与网关（不下载解包）
-$env:WB_SIGNER_MODE="standalone"
-node dist/cli.js start
-node dist/cli.js gateway-start
-node dist/cli.js status     # 查看当前宿主模式、PID、Node 版本
-
-# 指定桌面版原生模块路径（可选，路径含空格也可）
-$env:WB_TURING_MODULE="C:\Program Files\WorkBuddy\versions\5.13.2\resources\app.asar.unpacked\native\turing-sdk\build\Release\turing_sdk.node"
-```
-
-  - 切回默认官方模式：清掉环境变量（`Remove-Item Env:WB_SIGNER_MODE`）后执行 `node dist/cli.js start`（如网关开着也请不带该变量重启网关）。
+- 签名宿主始终由官方 `WorkBuddy-app.exe`（`ELECTRON_RUN_AS_NODE=1`，内嵌 Node `v22.21.1` + Electron BoringSSL）运行。所有发往 `*.workbuddy.cn` 的鉴权业务请求（模型对话、积分、签到、模型列表、在线心跳、设备上报、token 刷新）统一经宿主的 `/upstream` 用官方进程 https 栈发出，由宿主在进程内原生调 `turing_sdk.node` 注入 `x-device-token`；chat 的 `x-stainless-runtime-version` 强制对齐进程真实版本，实现同一账号全部业务流量 TLS 栈、设备票和宿主画像同源。
+- 保活调度器默认每 22~26 小时低频检查一次官方最新版本，发现新版 zip 自动解包并重启签名宿主（可用环境变量 `WB_AUTO_UPDATE_RUNTIME=0` 关闭自动检查）。
+- 心跳遇到 `401` 会将该账号标记为 `needsReauth`（可在 `/accounts` 与 `/accounts/:uid/keepalive` 查看）并做 6 小时长退避，不再每几分钟刷无效请求；`autoRefresh` 账号会先尝试刷新恢复，重新登录或 token 更新后心跳自动恢复。
 
 ### 4. 启动统一网关服务（对外提供本地 HTTP API）
 
